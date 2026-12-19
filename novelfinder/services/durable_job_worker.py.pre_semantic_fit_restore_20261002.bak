@@ -1,0 +1,317 @@
+from __future__ import annotations
+import argparse, json, os, sqlite3, time, traceback, threading
+from dataclasses import asdict, is_dataclass
+from pathlib import Path
+from typing import Any
+
+from novelfinder.services.safe_io import atomic_write_json
+
+def _connect(root: Path) -> sqlite3.Connection:
+    from novelfinder.services.durable_job_server import connect
+    return connect(root)
+
+def _update(root: Path, job_id: str, **fields: Any) -> None:
+    if not fields:
+        return
+    fields["updated_at"]=time.time()
+    keys=list(fields)
+    sql="UPDATE jobs SET "+",".join(f"{k}=?" for k in keys)+" WHERE job_id=?"
+    c=_connect(root)
+    try:
+        c.execute(sql,[fields[k] for k in keys]+[job_id]); c.commit()
+    finally:
+        c.close()
+
+def _job(root: Path, job_id: str) -> dict[str, Any]:
+    c=_connect(root)
+    try:
+        row=c.execute("SELECT * FROM jobs WHERE job_id=?",(job_id,)).fetchone()
+        if not row: raise RuntimeError("JOB_NOT_FOUND")
+        return dict(row)
+    finally:
+        c.close()
+
+def _restore_openrouter(spec: Any):
+    if not isinstance(spec,dict) or not spec.get("__openrouter_client__"):
+        return None
+    try:
+        from novelfinder.config import SETTINGS
+        from novelfinder.services.openrouter import OpenRouterClient
+        key=str(getattr(SETTINGS,"openrouter_api_key","") or "")
+        if not key:
+            return None
+        return OpenRouterClient(api_key=key,model=str(spec.get("model") or "openrouter/free"),timeout=float(spec.get("timeout") or 60))
+    except Exception:
+        return None
+
+def _restore_research_ai(spec: Any):
+    if not isinstance(spec,dict) or not spec.get("__research_ai_client__"):
+        return None
+    try:
+        from novelfinder.config import SETTINGS
+        from novelfinder.services.research_ai import ResearchAIClient
+        return ResearchAIClient(
+            openrouter_api_key=str(SETTINGS.openrouter_api_key or "") if spec.get("openrouter_requested") else "",
+            openrouter_model=str(spec.get("openrouter_model") or SETTINGS.openrouter_model or "openrouter/free"),
+            timeout=float(spec.get("timeout") or SETTINGS.openrouter_timeout or 60),
+            gemini_api_key=str(SETTINGS.gemini_api_key or "") if spec.get("gemini_requested") else "",
+            gemini_model=str(spec.get("gemini_model") or SETTINGS.gemini_model or "auto"),
+            use_gemini_fallback=bool(spec.get("use_gemini_fallback")),
+            allow_local_only=bool(spec.get("allow_local_only")),
+            ollama_enabled=bool(spec.get("ollama_enabled")),
+            ollama_base_url=str(spec.get("ollama_base_url") or SETTINGS.ollama_base_url),
+            ollama_model=str(spec.get("ollama_model") or SETTINGS.ollama_model),
+            prefer_local=bool(spec.get("prefer_local",True)),
+            use_omniroute_fallback=bool(spec.get("use_omniroute_fallback",True)),
+            omniroute_model=str(spec.get("omniroute_model") or "auto"),
+            omniroute_timeout=float(spec.get("omniroute_timeout") or 12.0),
+        )
+    except Exception:
+        return None
+
+def _run_pipeline(root: Path, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    from novelfinder.config import SETTINGS
+    from novelfinder.models import PipelineOptions
+    from novelfinder.pipeline import run_pipeline
+    options_dict=dict(payload.get("options") or {})
+    requests=dict(payload.get("secret_requests") or {})
+    if requests.get("brave_api_key"):
+        options_dict["brave_api_key"]=str(SETTINGS.brave_api_key or "")
+    if requests.get("tavily_api_key"):
+        options_dict["tavily_api_key"]=str(SETTINGS.tavily_api_key or "")
+    if requests.get("jina_api_key"):
+        options_dict["jina_api_key"]=str(SETTINGS.jina_api_key or "")
+    if requests.get("gemini_api_key"):
+        options_dict["gemini_api_key"]=str(SETTINGS.gemini_api_key or "")
+    options=PipelineOptions.from_dict(options_dict)
+    last=[0.0]
+    def progress(message: str, value: float) -> None:
+        now=time.time()
+        if now-last[0] < 0.35 and float(value) < 0.999:
+            return
+        last[0]=now
+        _update(root,job_id,message=str(message)[:1000],progress=max(0.0,min(1.0,float(value))),heartbeat_at=now)
+    result=run_pipeline(
+        url=str(payload.get("url") or ""),
+        api_key=str(SETTINGS.openrouter_api_key or "") if payload.get("openrouter_requested") else "",
+        model=str(payload.get("model") or SETTINGS.openrouter_model or "openrouter/free"),
+        options=options,
+        progress=progress,
+    )
+    return result.to_dict() if hasattr(result,"to_dict") else result
+
+def _run_multilingual(root: Path, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    from novelfinder.config import SETTINGS
+    from novelfinder.services.automatic_multilingual import prepare_automatic_multilingual_cycle
+    from novelfinder.services.artifact_recovery import recover_dubbing_artifacts, recover_translation_artifacts
+    from novelfinder.services.global_media import recover_language_media_from_disk
+    from novelfinder.services.research_ai import ResearchAIClient
+    from novelfinder.services.review_queue import ReviewQueueStore
+
+    video_id=str(payload.get("video_id") or "")
+    transcript_path=Path(str(payload.get("transcript_path") or ""))
+    video_path=Path(str(payload.get("video_path") or ""))
+    output_dir=Path(str(payload.get("output_dir") or ""))
+    media_root=Path(str(payload.get("media_root") or output_dir.parent))
+    result_path=Path(str(payload.get("result_path") or ""))
+    scene_path=Path(str(payload.get("scene_analysis_path") or ""))
+    result={}
+    if result_path.is_file():
+        try:
+            loaded=json.loads(result_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded,dict): result=loaded
+        except Exception:
+            result={}
+
+    allow_external=bool(payload.get("allow_external_services"))
+    ollama_enabled=bool(getattr(SETTINGS,"ollama_enabled",False))
+    if not ollama_enabled:
+        try:
+            from novelfinder.services.ollama_ai import ollama_status
+            ollama_enabled=bool(ollama_status(
+                base_url=str(getattr(SETTINGS,"ollama_base_url","") or ""),
+                model=str(getattr(SETTINGS,"ollama_model","") or ""),
+                timeout=2.0,
+            ).get("available"))
+        except Exception:
+            ollama_enabled=False
+    client=ResearchAIClient(
+        openrouter_api_key=str(getattr(SETTINGS,"openrouter_api_key","") or "") if allow_external else "",
+        openrouter_model=str(getattr(SETTINGS,"openrouter_model","openrouter/free") or "openrouter/free"),
+        timeout=float(getattr(SETTINGS,"openrouter_timeout",60) or 60),
+        gemini_api_key=str(getattr(SETTINGS,"gemini_api_key","") or "") if allow_external else "",
+        gemini_model=str(getattr(SETTINGS,"gemini_model","auto") or "auto"),
+        use_gemini_fallback=bool(allow_external and getattr(SETTINGS,"gemini_api_key","")),
+        ollama_enabled=ollama_enabled,
+        ollama_base_url=str(getattr(SETTINGS,"ollama_base_url","") or ""),
+        ollama_model=str(getattr(SETTINGS,"ollama_model","") or ""),
+        prefer_local=True,
+        allow_local_only=not allow_external,
+    )
+
+    existing={}
+    pt_translation=recover_translation_artifacts(
+        output_dir=media_root, transcript_path=transcript_path,
+        source_language="auto", target_language="pt-BR",
+    )
+    pt_dubbing={}
+    if pt_translation:
+        pt_dubbing=recover_dubbing_artifacts(
+            output_dir=media_root, video_path=video_path,
+            target_language="pt-BR", translation_artifacts=pt_translation,
+        )
+    existing["pt-BR"]={"translation":pt_translation or {},"dubbing":pt_dubbing or {}}
+    for language in ("en-US","zh-CN"):
+        lang_dir=output_dir / language.replace("-","_")
+        existing[language]=recover_language_media_from_disk(
+            output_dir=lang_dir, video_path=video_path,
+            target_language=language, transcript_path=transcript_path,
+        ) or {}
+
+    review_store=ReviewQueueStore(Path(getattr(SETTINGS,"data_dir",root/"data")) / "learning" / "user_review_queue.sqlite")
+    evolutionary_path=Path(str(getattr(SETTINGS,"evolutionary_memory_path","") or ""))
+    if not bool(getattr(SETTINGS,"evolutionary_memory_enabled",False)):
+        evolutionary_path=Path("")
+
+    last=[0.0]
+    def progress(message: str, value: float) -> None:
+        now=time.time()
+        if now-last[0] < 0.35 and float(value) < 0.999:
+            return
+        last[0]=now
+        _update(root,job_id,message=str(message)[:1000],progress=max(0.0,min(1.0,float(value))),heartbeat_at=now)
+
+    return prepare_automatic_multilingual_cycle(
+        video_id=video_id,
+        transcript_path=transcript_path,
+        video_path=video_path,
+        output_dir=output_dir,
+        result=result,
+        scene_analysis_path=scene_path if scene_path.is_file() else None,
+        evolutionary_memory_path=evolutionary_path if str(evolutionary_path) and evolutionary_path.is_file() else None,
+        client=client,
+        progress=progress,
+        existing_media=existing,
+        review_store=review_store,
+    )
+
+def _run_translation(root: Path, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    from novelfinder.services.translation_api import save_translation_artifacts_compat
+    kwargs=dict(payload.get("kwargs") or {})
+    kwargs["client"]=_restore_research_ai(kwargs.get("client"))
+    last=[0.0]
+    def progress(message: str, value: float) -> None:
+        now=time.time()
+        if now-last[0] < 0.35 and float(value) < 0.999:
+            return
+        last[0]=now
+        _update(root,job_id,message=str(message)[:1000],progress=max(0.0,min(1.0,float(value))),heartbeat_at=now)
+    kwargs["progress"]=progress
+    return save_translation_artifacts_compat(**kwargs)
+
+def _run_dubbing(root: Path, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    from novelfinder.services.dubbing_api import create_dubbed_video_compat
+    from novelfinder.services.artifact_recovery import save_dubbing_artifacts
+    kwargs=dict(payload.get("kwargs") or {})
+    kwargs["cast_client"]=_restore_openrouter(kwargs.get("cast_client"))
+    last_write=[0.0]
+    def progress(message: str, value: float) -> None:
+        now=time.time()
+        if now-last_write[0] < 0.35 and float(value) < 0.999:
+            return
+        last_write[0]=now
+        _update(root,job_id,message=str(message)[:1000],progress=max(0.0,min(1.0,float(value))),heartbeat_at=now)
+    kwargs["progress"]=progress
+    result=create_dubbed_video_compat(**kwargs)
+    meta=dict(payload.get("meta") or {})
+    output_dir=Path(str(kwargs.get("output_dir") or meta.get("output_dir") or ""))
+    video_id=str(meta.get("video_id") or (kwargs.get("result_context") or {}).get("video_id") or "")
+    target_language=str(kwargs.get("target_language") or meta.get("target_language") or "pt-BR")
+    if output_dir and video_id:
+        try:
+            manifest=save_dubbing_artifacts(output_dir=output_dir,video_id=video_id,target_language=target_language,artifacts=result)
+            result["manifest_path"]=str(manifest)
+        except Exception as exc:
+            result["manifest_write_error"]=f"{type(exc).__name__}: {exc}"[:500]
+    return result
+
+def _run_sleep(root: Path, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    seconds=max(0.1,float(payload.get("seconds") or 1))
+    steps=max(1,int(payload.get("steps") or 5))
+    for i in range(steps):
+        time.sleep(seconds/steps)
+        _update(root,job_id,message=f"teste persistente {i+1}/{steps}",progress=(i+1)/steps,heartbeat_at=time.time())
+    return {"ok":True,"seconds":seconds,"pid":os.getpid()}
+
+def main() -> int:
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--root",required=True)
+    ap.add_argument("--job-id",required=True)
+    args=ap.parse_args()
+    root=Path(args.root).resolve(); job_id=str(args.job_id)
+    # Deterministic project Python environment. A stale Chocolatey python shim
+    # on the host must never be selected by uv/subprocesses used by TTS tools.
+    venv_scripts = root / "venv" / "Scripts"
+    venv_python = venv_scripts / "python.exe"
+    current_path = str(os.environ.get("PATH") or "")
+    path_parts = [part for part in current_path.split(os.pathsep) if part]
+    broken_choco = str(Path(r"C:\ProgramData\chocolateyin")).casefold()
+    clean_parts = [part for part in path_parts if str(Path(part)).casefold() != broken_choco]
+    os.environ["PATH"] = os.pathsep.join([str(venv_scripts), *clean_parts])
+    os.environ["VIRTUAL_ENV"] = str(root / "venv")
+    if venv_python.is_file():
+        os.environ["UV_PYTHON"] = str(venv_python)
+        os.environ["PYTHON"] = str(venv_python)
+    # Heavy media/AI workers may consume all logical CPUs. Keep full compute
+    # availability but yield scheduling priority to Streamlit/browser/guardian.
+    try:
+        import psutil
+        proc = psutil.Process()
+        if os.name == "nt":
+            proc.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+        else:
+            proc.nice(5)
+    except Exception:
+        pass
+    row=_job(root,job_id)
+    payload=json.loads(Path(row["payload_path"]).read_text(encoding="utf-8"))
+    _update(root,job_id,state="running",worker_pid=os.getpid(),heartbeat_at=time.time(),message="Worker persistente executando.")
+    heartbeat_stop=threading.Event()
+    def heartbeat_loop() -> None:
+        while not heartbeat_stop.wait(2.0):
+            try:
+                _update(root,job_id,heartbeat_at=time.time())
+            except Exception:
+                pass
+    heartbeat_thread=threading.Thread(target=heartbeat_loop,name="NovelFinderJobHeartbeat",daemon=True)
+    heartbeat_thread.start()
+    try:
+        kind=str(row["kind"])
+        if kind=="dubbing":
+            result=_run_dubbing(root,job_id,payload)
+        elif kind=="pipeline":
+            result=_run_pipeline(root,job_id,payload)
+        elif kind=="translation":
+            result=_run_translation(root,job_id,payload)
+        elif kind=="multilingual":
+            result=_run_multilingual(root,job_id,payload)
+        elif kind=="sleep":
+            result=_run_sleep(root,job_id,payload)
+        else:
+            raise RuntimeError(f"UNSUPPORTED_DURABLE_JOB:{kind}")
+        result_path=Path(row["result_path"]); result_path.parent.mkdir(parents=True,exist_ok=True)
+        atomic_write_json(result_path, result, indent=2, attempts=8, delay_seconds=0.12)
+        _update(root,job_id,state="complete",progress=1.0,message="Job conclu?do no servidor.",worker_pid=0,heartbeat_at=time.time(),finished_at=time.time(),error="")
+        heartbeat_stop.set()
+        return 0
+    except BaseException as exc:
+        err=f"{type(exc).__name__}: {exc}"
+        log=(root/"data"/"job_server"/"logs"/f"{job_id}.log")
+        log.parent.mkdir(parents=True,exist_ok=True)
+        log.write_text(traceback.format_exc(),encoding="utf-8")
+        _update(root,job_id,state="failed",message="Job falhou no servidor.",worker_pid=0,error=err[:4000],heartbeat_at=time.time(),finished_at=time.time())
+        heartbeat_stop.set()
+        return 1
+
+if __name__=="__main__":
+    raise SystemExit(main())

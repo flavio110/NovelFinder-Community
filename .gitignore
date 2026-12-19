@@ -1,0 +1,44 @@
+# Segredos e credenciais — nunca versionar
+.env
+.env.*
+*.pem
+*.key
+*credentials*
+*secret*
+token.json
+client_secret*.json
+id_rsa*
+
+# Dados de uso, bancos, estado e midias
+data/
+models/
+backups/
+samples/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+*.mp4
+*.mp3
+*.wav
+*.mkv
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.venv_*/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build da edicao
+.community-build
+build-report.json
+
+# Sistema
+Thumbs.db
+Desktop.ini
+nul

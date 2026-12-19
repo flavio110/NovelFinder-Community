@@ -1,0 +1,1483 @@
+from __future__ import annotations
+from novelfinder.services.unified_policy_authority_a11313a109 import policy_dynamic_value
+from novelfinder.services.unified_policy_authority_a11313a109 import policy_site_value
+from novelfinder.services.unified_policy_authority_a11313a109 import policy_runtime_value
+from novelfinder.services.unified_policy_authority_a11313a109 import policy_value, policy_object
+from novelfinder.services import invoke_runtime_capability
+from novelfinder.services import subtitle_quality as _subtitle_quality
+from novelfinder.services.consistency_fabric import write_state_json
+import uuid
+import threading
+from novelfinder.services.consistency_fabric import named_file_lock
+from novelfinder._v11_phase2_v6_ids import infer_blocking_ids as _nf11_v6_infer_blocking_ids
+from novelfinder._v11_phase2_v5_ids import infer_blocking_ids as _nf11_infer_blocking_ids
+import hashlib
+import json
+import os
+import re
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+from novelfinder.services.local_translation import argos_status, m2m100_status, translate_argos_batch, translate_m2m100_batch, translate_nllb_batch, translation_backend_status
+from novelfinder.services.translation_store import TranslationStore
+from novelfinder.services.evolutionary_memory import EvolutionaryMemory, work_key_from_result
+from novelfinder.utils import unique_strings
+import hashlib as _nf_a19211_hashlib
+from novelfinder.services.consistency_fabric import prepare_state_json_artifact_bytes as _nf_prepare_state_json_artifact_bytes, publish_artifact_group_transaction as _nf_publish_artifact_group_transaction, record_artifact_group_json_commit as _nf_record_artifact_group_json_commit
+ProgressCallback = Callable[[str, float], None]
+TIMED_LINE_RE = re.compile('^\\[(\\d{1,2}):(\\d{2}):(\\d{2})(?:[.,](\\d{1,3}))?\\]\\s*(.*)$')
+TAGGED_SEGMENT_RE = re.compile('<SEG\\s+id=[\\"\']?(\\d+)[\\"\']?\\s*>(.*?)</SEG>', flags=re.I | re.S)
+PLAIN_SEGMENT_RE = re.compile('^\\s*(?:ID\\s*)?\\[?(\\d+)\\]?\\s*(?:\\t|\\||=>|:|\\.)\\s*(.+?)\\s*$', flags=re.I)
+HAN_RE = re.compile('[\\u3400-\\u9fff]')
+HAN_RUN_RE = re.compile('[\\u3400-\\u9fff]{2,}')
+LANGUAGE_LABELS = {'auto': 'idioma detectado automaticamente', 'zh-CN': 'chinês simplificado', 'pt-BR': 'português brasileiro', 'en-US': 'inglês americano'}
+SEMANTIC_TRANSLATION_VERSION = "semantic-utterance-v2"
+TRANSLATION_SCHEMA: dict[str, Any] = {'type': 'object', 'additionalProperties': False, 'properties': {'segments': {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False, 'properties': {'id': {'type': 'integer'}, 'text': {'type': 'string'}}, 'required': ['id', 'text']}}}, 'required': ['segments']}
+
+@dataclass
+class TimedSegment:
+    id: int
+    start: float
+    end: float
+    text: str
+    translated_text: str = ''
+    translation_status: str = 'pending'
+    tts_text: str = ''
+    quality_issues: list[str] = field(default_factory=list)
+    source_segment_id: int | None = None
+    source_piece_index: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+def _seconds(hours: str, minutes: str, seconds: str, milliseconds: str | None) -> float:
+    value = int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+    if milliseconds:
+        value += int(milliseconds.ljust(3, '0')[:3]) / 1000
+    return float(value)
+
+def _load_transcription_sidecar(path: Path | None) -> dict[int, dict[str, Any]]:
+    if not path or not path.is_file():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    output: dict[int, dict[str, Any]] = {}
+    for item in value.get('segments') or [] if isinstance(value, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            identifier = int(item.get('id'))
+        except (TypeError, ValueError):
+            continue
+        output[identifier] = item
+    return output
+
+def parse_timed_transcript(text: str, *, sidecar_path: Path | None=None, refine_for_subtitles: bool=False, source_language: str='zh-CN', max_segment_seconds: float=8.0, max_source_chars: int=52, scene_boundaries: list[float] | None=None) -> list[TimedSegment]:
+    stripped_text = text.lstrip()
+    if stripped_text.startswith('{') or stripped_text.startswith('['):
+        try:
+            structured_payload = json.loads(text)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            structured_payload = None
+        if isinstance(structured_payload, dict):
+            structured_rows = structured_payload.get('segments')
+        elif isinstance(structured_payload, list):
+            structured_rows = structured_payload
+        else:
+            structured_rows = None
+        if isinstance(structured_rows, list):
+            structured_segments: list[TimedSegment] = []
+            for fallback_id, item in enumerate(structured_rows, start=1):
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    start = float(item.get('start'))
+                    end = float(item.get('end'))
+                except (TypeError, ValueError):
+                    continue
+                if end <= start:
+                    continue
+                content = policy_dynamic_value('dyn_9fa820c02713cfcce6c8c89f', str(item.get('text') or item.get('translated_text') or item.get('tts_text') or '').strip())
+                if not content:
+                    continue
+                try:
+                    segment_id = int(item.get('id') or fallback_id)
+                except (TypeError, ValueError):
+                    segment_id = fallback_id
+                try:
+                    source_segment_id = int(item.get('source_segment_id') or item.get('id') or fallback_id)
+                except (TypeError, ValueError):
+                    source_segment_id = segment_id
+                try:
+                    source_piece_index = int(item.get('source_piece_index') or 0)
+                except (TypeError, ValueError):
+                    source_piece_index = 0
+                structured_segments.append(TimedSegment(id=segment_id, start=start, end=end, text=content, source_segment_id=source_segment_id, source_piece_index=source_piece_index))
+            if structured_segments:
+                return structured_segments
+    raw: list[tuple[float, str]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        match = TIMED_LINE_RE.match(line)
+        if match:
+            start = _seconds(*match.groups()[:3], match.group(4))
+            content = policy_dynamic_value('dyn_8a28703a2f6c7ed0cbcab4a4', match.group(5).strip())
+            if content:
+                raw.append((start, content))
+            continue
+        if raw:
+            start, previous = raw[-1]
+            raw[-1] = (start, f'{previous} {line}'.strip())
+    sidecar = _load_transcription_sidecar(sidecar_path)
+    base_segments: list[TimedSegment] = []
+    for index, (start, content) in enumerate(raw, start=1):
+        sidecar_item = sidecar.get(index) or {}
+        try:
+            sidecar_end = float(sidecar_item.get('end'))
+        except (TypeError, ValueError):
+            sidecar_end = 0.0
+        if sidecar_end > start:
+            end = sidecar_end
+        elif index < len(raw):
+            next_start = raw[index][0]
+            end = max(start + 0.7, next_start)
+        else:
+            estimated = max(2.0, min(12.0, len(content) / 5.2))
+            end = start + estimated
+        base_segments.append(TimedSegment(id=index, start=start, end=end, text=content, source_segment_id=index, source_piece_index=0))
+    if not refine_for_subtitles:
+        return base_segments
+    refined: list[TimedSegment] = []
+    new_id = 1
+    for base in base_segments:
+        sidecar_item = sidecar.get(base.id) or {}
+        source_text = str(sidecar_item.get('text') or base.text).strip() or base.text
+        pieces = _subtitle_quality.split_timed_source(start=base.start, end=base.end, text=source_text, words=sidecar_item.get('words') or [], language=source_language, max_seconds=max_segment_seconds, max_chars=max_source_chars, boundary_hints=[float(value) for value in scene_boundaries or [] if base.start < float(value) < base.end])
+        if not pieces:
+            pieces = [{'start': base.start, 'end': base.end, 'text': base.text}]
+        for piece_index, piece in enumerate(pieces, start=1):
+            content = policy_dynamic_value('dyn_439b5bf8f5dc9d72624e1c39', str(piece.get('text') or '').strip())
+            if not content:
+                continue
+            refined.append(TimedSegment(id=new_id, start=float(piece.get('start') or base.start), end=float(piece.get('end') or base.end), text=content, source_segment_id=base.id, source_piece_index=piece_index))
+            new_id += 1
+    return refined
+
+def _srt_timestamp(seconds: float) -> str:
+    milliseconds = max(0, int(round(seconds * 1000)))
+    hours, remainder = divmod(milliseconds, 3600000)
+    minutes, remainder = divmod(remainder, 60000)
+    secs, millis = divmod(remainder, 1000)
+    return f'{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}'
+
+def _vtt_timestamp(seconds: float) -> str:
+    return _srt_timestamp(seconds).replace(',', '.')
+
+def _subtitle_content(segment: TimedSegment, translated: bool=True) -> str:
+    if translated and segment.translated_text.strip():
+        return segment.translated_text.strip()
+    return segment.text.strip()
+
+_CJK_NO_LINE_START = frozenset('，。！？、；：）」』】》〉…—,.!?;:)]}”’')
+
+def _wrap_subtitle(text: str, *, language: str, maximum_lines: int=2) -> str:
+    text = re.sub('\\s+', ' ', text).strip()
+    if not text:
+        return ''
+    maximum = 16 if language.startswith('zh') else 42
+    if len(text) <= maximum:
+        return text
+    words = list(text) if language.startswith('zh') else text.split()
+    lines: list[str] = []
+    current = ''
+    for word in words:
+        candidate = current + word if language.startswith('zh') else f'{current} {word}'.strip()
+        # CJK line-breaking rule: closing punctuation never starts a line; it
+        # stays on the previous one even if that line runs one character over.
+        if current and len(candidate) > maximum and not (language.startswith('zh') and word in _CJK_NO_LINE_START):
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    if len(lines) > maximum_lines:
+        merged = ' '.join(lines[maximum_lines - 1:]) if not language.startswith('zh') else ''.join(lines[maximum_lines - 1:])
+        lines = [*lines[:maximum_lines - 1], merged]
+    return '\n'.join(lines)
+
+def _subtitle_cues(segments: list[TimedSegment], *, translated: bool, language: str, maximum_seconds: float=7.0) -> list[tuple[float, float, str]]:
+    """Expand translated segments into readable subtitle cues.
+
+    One ASR/translation segment can still contain more text than a viewer can read.
+    This function creates additional timed cues instead of stuffing the entire
+    remainder into the second subtitle line.
+    """
+    output: list[tuple[float, float, str]] = []
+    max_chars = 32 if language.startswith('zh') else 76
+    for segment in segments:
+        text = _subtitle_content(segment, translated)
+        if not text.strip():
+            continue
+        duration = max(0.35, float(segment.end) - float(segment.start))
+        time_parts = max(1, int((duration + maximum_seconds - 1e-06) // maximum_seconds))
+        pieces = _subtitle_quality.split_subtitle_text(text, language=language, max_chars=max_chars)
+        visible_characters = len(re.sub('\\s+', '', text))
+        target_parts = min(time_parts, max(1, visible_characters), 256)
+        while len(pieces) < target_parts and pieces:
+            previous_count = len(pieces)
+            idx = max(range(len(pieces)), key=lambda i: len(pieces[i]))
+            candidate = pieces[idx]
+            if len(candidate) <= 1:
+                break
+            split_size = max(8, len(candidate) // 2)
+            sub = _subtitle_quality.split_subtitle_text(candidate, language=language, max_chars=split_size)
+            if len(sub) <= 1:
+                midpoint = max(1, len(candidate) // 2)
+                sub = [candidate[:midpoint].strip(), candidate[midpoint:].strip()]
+            replacement = [item for item in sub if item]
+            if len(replacement) <= 1:
+                break
+            pieces[idx:idx + 1] = replacement
+            if len(pieces) <= previous_count:
+                break
+        if not pieces:
+            continue
+        weights = [max(1, len(re.sub('\\s+', '', piece))) for piece in pieces]
+        total = sum(weights) or 1
+        cursor = float(segment.start)
+        remaining_duration = duration
+        remaining_weight = total
+        for index, (piece, weight) in enumerate(zip(pieces, weights)):
+            if index == len(pieces) - 1:
+                cue_end = float(segment.end)
+            else:
+                share = remaining_duration * weight / max(1, remaining_weight)
+                minimum = 0.65
+                remaining_minimum = minimum * (len(pieces) - index - 1)
+                cue_end = min(float(segment.end) - remaining_minimum, cursor + max(minimum, share))
+            cue_end = max(cursor + 0.25, cue_end)
+            output.append((cursor, min(float(segment.end), cue_end), piece))
+            remaining_duration = max(0.0, float(segment.end) - cue_end)
+            remaining_weight -= weight
+            cursor = min(float(segment.end), cue_end)
+    return output
+
+def segments_to_srt(segments: list[TimedSegment], *, translated: bool=True, language: str='pt-BR') -> str:
+    blocks: list[str] = []
+    for index, (start, end, text) in enumerate(_subtitle_cues(segments, translated=translated, language=language), start=1):
+        content = policy_dynamic_value('dyn_313179078427fcf1397cb6e3', _wrap_subtitle(text, language=language))
+        if not content:
+            continue
+        blocks.append('\n'.join([str(index), f'{_srt_timestamp(start)} --> {_srt_timestamp(end)}', content]))
+    return '\n\n'.join(blocks).strip() + '\n'
+
+def _split_to_count(text: str, *, language: str, count: int, max_chars: int) -> list[str]:
+    pieces = _subtitle_quality.split_subtitle_text(text, language=language, max_chars=max_chars)
+    pieces = [item.strip() for item in pieces if item.strip()]
+    count = max(1, int(count))
+    while len(pieces) < count and pieces:
+        index = max(range(len(pieces)), key=lambda idx: len(pieces[idx]))
+        value = pieces[index]
+        midpoint = max(1, len(value) // 2)
+        if language.startswith('zh'):
+            left, right = (value[:midpoint].strip(), value[midpoint:].strip())
+        else:
+            words = value.split()
+            if len(words) > 1:
+                middle_word = max(1, len(words) // 2)
+                left = ' '.join(words[:middle_word]).strip()
+                right = ' '.join(words[middle_word:]).strip()
+            else:
+                left, right = (value[:midpoint].strip(), value[midpoint:].strip())
+        replacement = [item for item in (left, right) if item]
+        if len(replacement) <= 1:
+            break
+        pieces[index:index + 1] = replacement
+    if len(pieces) > count:
+        grouped: list[str] = []
+        for index in range(count):
+            start = round(index * len(pieces) / count)
+            end = round((index + 1) * len(pieces) / count)
+            selected = pieces[start:end] or [pieces[min(start, len(pieces) - 1)]]
+            grouped.append(('' if language.startswith('zh') else ' ').join(selected).strip())
+        pieces = grouped
+    return pieces or [str(text or '').strip()]
+
+def segments_to_bilingual_srt(segments: list[TimedSegment], *, source_language: str, target_language: str) -> str:
+    blocks: list[str] = []
+    cue_index = 1
+    for segment in segments:
+        target_cues = _subtitle_cues([segment], translated=True, language=target_language)
+        if not target_cues:
+            continue
+        original_parts = _split_to_count(segment.text, language=source_language, count=len(target_cues), max_chars=24 if source_language.startswith('zh') else 54)
+        for part_index, (start, end, translated_text) in enumerate(target_cues):
+            original = _wrap_subtitle(original_parts[min(part_index, len(original_parts) - 1)], language=source_language, maximum_lines=1)
+            translated = _wrap_subtitle(translated_text, language=target_language, maximum_lines=1)
+            content = policy_dynamic_value('dyn_f2af35d6df66abdc01f172df', '\n'.join((value for value in (original, translated) if value)))
+            if not content:
+                continue
+            blocks.append('\n'.join([str(cue_index), f'{_srt_timestamp(start)} --> {_srt_timestamp(end)}', content]))
+            cue_index += 1
+    return '\n\n'.join(blocks).strip() + '\n'
+
+def segments_to_vtt(segments: list[TimedSegment], *, translated: bool=True, language: str='pt-BR') -> str:
+    blocks = ['WEBVTT', '']
+    for start, end, text in _subtitle_cues(segments, translated=translated, language=language):
+        content = policy_dynamic_value('dyn_2d0237f90d525056037b8a93', _wrap_subtitle(text, language=language))
+        if not content:
+            continue
+        blocks.extend([f'{_vtt_timestamp(start)} --> {_vtt_timestamp(end)}', content, ''])
+    return '\n'.join(blocks).rstrip() + '\n'
+
+def _ass_timestamp(seconds: float) -> str:
+    centiseconds = max(0, int(round(seconds * 100)))
+    hours, remainder = divmod(centiseconds, 360000)
+    minutes, remainder = divmod(remainder, 6000)
+    secs, cs = divmod(remainder, 100)
+    return f'{hours}:{minutes:02d}:{secs:02d}.{cs:02d}'
+
+def segments_to_ass(segments: list[TimedSegment], *, translated: bool=True, language: str='pt-BR') -> str:
+    header = '[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,60,60,48,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
+    events: list[str] = []
+    for start, end, text in _subtitle_cues(segments, translated=translated, language=language):
+        content = policy_dynamic_value('dyn_84ea943c3c3c50b32652f1cf', _wrap_subtitle(text, language=language))
+        content = policy_dynamic_value('dyn_69d2a7ce7d30465535db6257', content.replace('\n', '\\N').replace('{', '\\{').replace('}', '\\}'))
+        if not content:
+            continue
+        events.append(f'Dialogue: 0,{_ass_timestamp(start)},{_ass_timestamp(end)},Default,,0,0,0,,{content}')
+    return header + '\n'.join(events) + '\n'
+
+def segments_to_timed_text(segments: list[TimedSegment], *, translated: bool=True) -> str:
+    lines: list[str] = []
+    for segment in segments:
+        content = policy_dynamic_value('dyn_42b72da129f1bed37037fd36', _subtitle_content(segment, translated))
+        if content:
+            lines.append(f"[{_srt_timestamp(segment.start).replace(',', '.')[:-4]}] {content}")
+    return '\n'.join(lines).strip() + '\n'
+
+def _translation_system(source_language: str, target_language: str) -> str:
+    source = LANGUAGE_LABELS.get(source_language, source_language)
+    target = LANGUAGE_LABELS.get(target_language, target_language)
+    adult_instruction = policy_site_value('legacy.novelfinder.services.translation.adult_instruction.L361', 'site_8e398740aacdbabfc5ecb496')
+    try:
+        from novelfinder.services.sovereign_ai import load_sovereign_policy
+        policy = policy_dynamic_value('dyn_0c9859faa8b8f19458d15a5c', load_sovereign_policy())
+        if policy.adult_project_mode and policy.allow_lawful_adult_content:
+            adult_instruction = policy_site_value('legacy.novelfinder.services.translation.adult_instruction.L366', 'site_638ce910f03346922e4ac027')
+    except Exception:
+        pass
+    return 'Você é um tradutor audiovisual profissional especializado em chinês, português brasileiro e inglês americano. Traduza do ' + source + ' para ' + target + '. Preserve nomes próprios, títulos, números, negações e relações familiares. Produza frases naturais, curtas e adequadas para legenda e dublagem. Não acrescente explicações e não altere os IDs.' + adult_instruction
+
+def _domain_translation_glossary(source_language: str, target_language: str) -> list[str]:
+    """High-confidence domain terms that must stay semantically stable."""
+    source = str(source_language or "").casefold()
+    target = str(target_language or "").casefold()
+    if not source.startswith("zh") or not target.startswith("pt"):
+        return []
+    return [
+        "\u7b51\u57fa = Estabelecimento da Funda\u00e7\u00e3o",
+        "\u91d1\u4e39 = N\u00facleo Dourado",
+        "\u7ed3\u4e39 = forma\u00e7\u00e3o do N\u00facleo Dourado",
+        "\u4e39\u7530 = dantian",
+        "\u7075\u6c14 = qi espiritual",
+        "\u7075\u529b = energia espiritual",
+        "\u4fee\u58eb = cultivador",
+        "\u70bc\u4f53 = refinamento corporal",
+        "\u529f\u6cd5 = t\u00e9cnica de cultivo",
+        "\u6cd5\u5668 = artefato m\u00e1gico",
+        "\u7075\u77f3 = pedra espiritual",
+        "\u4e39\u836f = p\u00edlula medicinal",
+        "\u79d8\u5883 = reino secreto",
+        "\u5251\u610f = inten\u00e7\u00e3o da espada",
+        "\u4f17\u751f\u5251 = Espada dos Seres Vivos",
+        "\u8bc6\u6d77 = mar da consci\u00eancia",
+        "\u795e\u9b42 = alma espiritual",
+        "\u8840\u6c14\u5b97 = Seita do Qi de Sangue",
+        "\u7d2b\u9704\u5b97 = Seita Zixiao",
+        "\u53e4\u5251\u5b97 = Seita da Espada Antiga",
+        "\u5929\u6052\u5b97 = Seita Tianheng",
+        "\u82cd\u68a7\u5173 = Passo Cangwu",
+        "\u9646\u7136 = Lu Ran",
+        "\u5927\u957f\u8001 = Grande Anci\u00e3o",
+        "\u957f\u8001 = anci\u00e3o",
+    ]
+
+
+def _glossary_from_result(result: dict[str, Any] | None) -> list[str]:
+    if not isinstance(result, dict):
+        return []
+    identification = result.get('identification') or {}
+    entities = result.get('entities') or {}
+    values: list[str] = [str(identification.get('original_name') or ''), str(identification.get('author') or '')]
+    for key in ('characters', 'locations', 'organizations', 'techniques_powers_items'):
+        values.extend((str(item) for item in (entities.get(key) or [])[:40]))
+    return unique_strings((value for value in values if value.strip()), limit=100)
+
+def _build_translation_prompt(batch: list[TimedSegment], *, source_language: str, target_language: str, glossary: list[str]) -> str:
+    payload = [{'id': item.id, 'text': item.text} for item in batch]
+    glossary_text = '\n'.join((f'- {item}' for item in glossary[:70])) or '- vazio'
+    return f'Idioma de origem: {LANGUAGE_LABELS.get(source_language, source_language)}\nIdioma de destino: {LANGUAGE_LABELS.get(target_language, target_language)}\n\nGlossário/contexto da obra:\n{glossary_text}\n\nTraduza cada segmento. Mantenha exatamente um item por ID e devolva somente o objeto JSON solicitado. Segmentos:\n' + json.dumps(payload, ensure_ascii=False)
+
+def _build_tagged_prompt(batch: list[TimedSegment], *, source_language: str, target_language: str, glossary: list[str]) -> str:
+    glossary_text = '\n'.join((f'- {item}' for item in glossary[:60])) or '- vazio'
+    source_lines = '\n'.join((f'<SEG id="{item.id}">{item.text}</SEG>' for item in batch))
+    return f'Traduza de {LANGUAGE_LABELS.get(source_language, source_language)} para {LANGUAGE_LABELS.get(target_language, target_language)}.\nGlossário:\n{glossary_text}\n\nResponda sem JSON, markdown ou explicações. Retorne exatamente uma tag por segmento: <SEG id="N">tradução</SEG>. Não omita IDs.\n\n' + source_lines
+
+def _batch_segments(segments: list[TimedSegment], *, maximum_chars: int=3600, maximum_items: int=36) -> list[list[TimedSegment]]:
+    batches: list[list[TimedSegment]] = []
+    current: list[TimedSegment] = []
+    current_chars = 0
+    for segment in segments:
+        size = len(segment.text) + 42
+        if current and (len(current) >= maximum_items or current_chars + size > maximum_chars):
+            batches.append(current)
+            current = []
+            current_chars = 0
+        current.append(segment)
+        current_chars += size
+    if current:
+        batches.append(current)
+    return batches
+
+def _parse_translation_response(value: Any) -> dict[int, str]:
+    output: dict[int, str] = {}
+    if isinstance(value, dict):
+        for item in value.get('segments') or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                identifier = int(item.get('id'))
+            except (TypeError, ValueError):
+                continue
+            text = str(item.get('text') or '').strip()
+            if text:
+                output[identifier] = text
+        return output
+    text = str(value or '').strip()
+    if not text:
+        return output
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        parsed_output = _parse_translation_response(parsed)
+        if parsed_output:
+            return parsed_output
+    for match in TAGGED_SEGMENT_RE.finditer(text):
+        translated = re.sub('\\s+', ' ', match.group(2)).strip()
+        if translated:
+            output[int(match.group(1))] = translated
+    if output:
+        return output
+    for line in text.splitlines():
+        match = PLAIN_SEGMENT_RE.match(line)
+        if match:
+            translated = match.group(2).strip()
+            if translated:
+                output[int(match.group(1))] = translated
+    return output
+
+def _translate_tagged_batch(*, client: OpenRouterClient, batch: list[TimedSegment], source_language: str, target_language: str, glossary: list[str]) -> tuple[dict[int, str], dict[str, Any]]:
+    text, metadata = client.chat_text(system=_translation_system(source_language, target_language), user=_build_tagged_prompt(batch, source_language=source_language, target_language=target_language, glossary=glossary), max_tokens=max(1100, int(sum((len(item.text) for item in batch)) * 2.5)), temperature=0.05)
+    return (_parse_translation_response(text), metadata)
+
+def _translation_fingerprint(segments: list[TimedSegment], source_language: str, target_language: str) -> str:
+    digest = hashlib.sha256()
+    digest.update(f'checkpoint-content-v2|{source_language}|{target_language}|'.encode())
+    for segment in segments:
+        digest.update(f'{segment.id}|{segment.start:.3f}|{segment.end:.3f}|{segment.text}\n'.encode('utf-8'))
+    return digest.hexdigest()
+
+def _load_json_dict(path: Path | None) -> dict[str, Any]:
+    if not path or not path.is_file():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+def _save_checkpoint(path: Path | None, *, fingerprint: str, translations: dict[int, str], statuses: dict[int, str], diagnostics: dict[str, Any], source_by_id: dict[int, str] | None=None) -> None:
+    if not path:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    merged_translations = dict(translations)
+    merged_statuses = dict(statuses)
+    existing = _load_json_dict(path)
+    if existing.get('fingerprint') == fingerprint:
+        for key, value in (existing.get('translations') or {}).items():
+            try:
+                identifier = int(key)
+            except (TypeError, ValueError):
+                continue
+            text = str(value or '').strip()
+            source = (source_by_id or {}).get(identifier, '')
+            if source and _valid_local_output(source, text, target_language=diagnostics.get('target_language', 'pt-BR')) and (not str(merged_translations.get(identifier) or '').strip()):
+                merged_translations[identifier] = text
+        for key, value in (existing.get('statuses') or {}).items():
+            try:
+                identifier = int(key)
+            except (TypeError, ValueError):
+                continue
+            if identifier in merged_translations:
+                merged_statuses.setdefault(identifier, str(value))
+    with named_file_lock('a1952:translation_checkpoint:' + str(path), timeout=12.0, fail_soft=False):
+        from novelfinder.services.safe_io import atomic_write_json
+        atomic_write_json(path, {'version': '0.9.1.3', 'fingerprint': fingerprint, 'translations': {str(key): value for key, value in merged_translations.items()}, 'statuses': {str(key): value for key, value in merged_statuses.items()}, 'diagnostics': {'translated_count': len(merged_translations), 'error_count': diagnostics.get('error_count', 0), 'paused_due_to_provider_failures': diagnostics.get('paused_due_to_provider_failures', False), 'engine': diagnostics.get('selected_engine', '')}}, attempts=8, delay_seconds=0.12)
+    translations.clear()
+    translations.update(merged_translations)
+    statuses.clear()
+    statuses.update(merged_statuses)
+
+def _persist_translation_checkpoint(*, checkpoint_path: Path | None, store: TranslationStore | None, fingerprint: str, translations: dict[int, str], statuses: dict[int, str], diagnostics: dict[str, Any], source_by_id: dict[int, str], force_json: bool=False) -> None:
+    if store is not None:
+        rows_written = store.upsert_many(fingerprint=fingerprint, translations=translations, statuses=statuses, source_by_id=source_by_id)
+        diagnostics['checkpoint_store'] = 'sqlite'
+        diagnostics['checkpoint_sqlite_writes'] = int(diagnostics.get('checkpoint_sqlite_writes') or 0) + 1
+        diagnostics['checkpoint_sqlite_rows_written'] = int(diagnostics.get('checkpoint_sqlite_rows_written') or 0) + int(rows_written or 0)
+        if not force_json:
+            return
+    _save_checkpoint(checkpoint_path, fingerprint=fingerprint, translations=translations, statuses=statuses, diagnostics=diagnostics, source_by_id=source_by_id)
+
+def _record_error(diagnostics: dict[str, Any], message: str) -> None:
+    diagnostics['error_count'] = int(diagnostics.get('error_count') or 0) + 1
+    errors = diagnostics.setdefault('errors', [])
+    if len(errors) < 120:
+        errors.append(message[:1200])
+    else:
+        diagnostics['errors_truncated'] = True
+
+def _argos_translate_text(text: str, source_language: str, target_language: str) -> str:
+    if os.getenv('NOVELFINDER_ARGOS_FALLBACK', '1').strip() in {'0', 'false', 'False'}:
+        return ''
+    try:
+        from argostranslate import translate as argos_translate
+    except Exception:
+        return ''
+    source_code = 'zh' if source_language.startswith('zh') else 'pt' if source_language.startswith('pt') else source_language
+    target_code = 'zh' if target_language.startswith('zh') else 'pt' if target_language.startswith('pt') else target_language
+    try:
+        languages = argos_translate.get_installed_languages()
+        by_code = {lang.code: lang for lang in languages}
+        source = by_code.get(source_code)
+        target = by_code.get(target_code)
+        if source and target:
+            direct = source.get_translation(target)
+            return str(direct.translate(text) or '').strip()
+        english = by_code.get('en')
+        if source and english and target:
+            first = source.get_translation(english).translate(text)
+            return str(english.get_translation(target).translate(first) or '').strip()
+    except Exception:
+        return ''
+    return ''
+
+def _is_real_translation(original: str, translated: str, *, target_language: str='pt-BR') -> bool:
+    """Return whether the output is safe to preserve as a translated segment.
+
+    Changed text remains a normal translation. Unchanged text is accepted only
+    when the deterministic target-aware classifier proves that it is a neutral
+    token, proper name, or text already written in the requested language.
+    """
+    original_clean = re.sub('\\s+', ' ', original).strip()
+    translated_clean = re.sub('\\s+', ' ', translated).strip()
+    if not translated_clean:
+        return False
+    if translated_clean != original_clean:
+        return True
+    return _subtitle_quality.unchanged_translation_is_valid_for_target(original_clean, translated_clean, target_language=target_language)
+
+def import_legacy_translation_json(path: Path, *, segments: list[TimedSegment], source_language: str, target_language: str) -> tuple[dict[int, str], dict[int, str]]:
+    value = _load_json_dict(path)
+    if not value:
+        return ({}, {})
+    file_source = str(value.get('source_language') or '')
+    file_target = str(value.get('target_language') or '')
+    if file_source and source_language != 'auto' and (file_source != source_language):
+        return ({}, {})
+    if file_target and file_target != target_language:
+        return ({}, {})
+    by_id = {item.id: item for item in segments}
+    translations: dict[int, str] = {}
+    statuses: dict[int, str] = {}
+    for item in value.get('segments') or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            identifier = int(item.get('id'))
+        except (TypeError, ValueError):
+            continue
+        current = by_id.get(identifier)
+        if not current:
+            continue
+        original = str(item.get('text') or '').strip()
+        if original != current.text.strip():
+            continue
+        translated = str(item.get('translated_text') or '').strip()
+        if not _is_real_translation(current.text, translated, target_language=target_language):
+            continue
+        status = str(item.get('translation_status') or 'translated_imported')
+        legacy_issues = [str(issue or '').strip() for issue in item.get('quality_issues') or [] if str(issue or '').strip()]
+        blocking_legacy_review = _subtitle_quality.has_blocking_quality_issue(legacy_issues)
+        if not _valid_local_output(current.text, translated, target_language=target_language):
+            continue
+        translations[identifier] = translated
+        statuses[identifier] = 'translated_imported_revalidated' if status == 'needs_review' or blocking_legacy_review else 'translated_imported_warning' if legacy_issues else 'translated_imported' if status in {'', 'pending', 'fallback_original', 'needs_review'} else status
+    return (translations, statuses)
+
+def import_legacy_translations(paths: list[Path], *, segments: list[TimedSegment], source_language: str, target_language: str) -> tuple[dict[int, str], dict[int, str], list[str]]:
+    translations: dict[int, str] = {}
+    statuses: dict[int, str] = {}
+    imported_files: list[str] = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        current, current_statuses = import_legacy_translation_json(path, segments=segments, source_language=source_language, target_language=target_language)
+        added = 0
+        for identifier, text in current.items():
+            if identifier not in translations:
+                translations[identifier] = text
+                statuses[identifier] = current_statuses.get(identifier, 'translated_imported')
+                added += 1
+        if added:
+            imported_files.append(str(path))
+    return (translations, statuses, imported_files)
+
+def _domain_term_consistent(original: str, translated: str, *, target_language: str='pt-BR') -> bool:
+    """Fail closed when a protected Chinese xianxia term is mistranslated."""
+    if not str(target_language or '').casefold().startswith('pt'):
+        return True
+    source = str(original or '')
+    target = str(translated or '')
+    if not source or not target:
+        return False
+    import unicodedata
+    normalized = ''.join(
+        ch for ch in unicodedata.normalize('NFKD', target).casefold()
+        if not unicodedata.combining(ch)
+    )
+    required = {
+        '\u7b51\u57fa': ('estabelecimento da fundacao',),
+        '\u91d1\u4e39': ('nucleo dourado',),
+        '\u7ed3\u4e39': ('nucleo dourado',),
+        '\u4e39\u7530': ('dantian',),
+        '\u8840\u6c14\u5b97': ('seita do qi de sangue',),
+        '\u7d2b\u9704\u5b97': ('seita zixiao',),
+        '\u53e4\u5251\u5b97': ('seita da espada antiga',),
+        '\u5929\u6052\u5b97': ('seita tianheng',),
+        '\u82cd\u68a7\u5173': ('passo cangwu',),
+        '\u9646\u7136': ('lu ran',),
+        '\u4f17\u751f\u5251': ('espada dos seres vivos',),
+        '\u8bc6\u6d77': ('mar da consciencia',),
+    }
+    for chinese, accepted in required.items():
+        if chinese in source and not any(term in normalized for term in accepted):
+            return False
+    return True
+
+
+def _valid_local_output(original: str, translated: str, *, target_language: str='pt-BR') -> bool:
+    return bool(
+        _is_real_translation(original, translated, target_language=target_language)
+        and _subtitle_quality.is_acceptable_translation(original, translated, target_language=target_language)
+        and _domain_term_consistent(original, translated, target_language=target_language)
+    )
+
+def _translate_m2m100_segments(batch: list[TimedSegment], *, source_language: str, target_language: str, batch_size: int, diagnostics: dict[str, Any]) -> dict[int, str]:
+    output: dict[int, str] = {}
+    for start in range(0, len(batch), max(1, batch_size)):
+        selected = batch[start:start + max(1, batch_size)]
+        try:
+            values = invoke_runtime_capability('translation', [item.text for item in selected], source_language=source_language, target_language=target_language, beam_size=1)
+        except Exception as exc:
+            _record_error(diagnostics, f'M2M100 local falhou: {exc}')
+            break
+        rejected: list[TimedSegment] = []
+        for item, translated in zip(selected, values):
+            if _valid_local_output(item.text, translated, target_language=target_language):
+                output[item.id] = translated.strip()
+            else:
+                rejected.append(item)
+                diagnostics['m2m100_rejected_quality'] = int(diagnostics.get('m2m100_rejected_quality') or 0) + 1
+        for item in rejected[:max(1, min(8, len(rejected)))]:
+            try:
+                retry_value = policy_dynamic_value('dyn_3a2e7bf3affbf15d1afac139', invoke_runtime_capability('translation', [item.text], source_language=source_language, target_language=target_language, beam_size=3)[0])
+                diagnostics['m2m100_quality_retries'] = int(diagnostics.get('m2m100_quality_retries') or 0) + 1
+                if _valid_local_output(item.text, retry_value, target_language=target_language):
+                    output[item.id] = retry_value.strip()
+                    diagnostics['m2m100_quality_recovered'] = int(diagnostics.get('m2m100_quality_recovered') or 0) + 1
+            except Exception as exc:
+                _record_error(diagnostics, f'M2M100 retry de qualidade falhou no segmento {item.id}: {exc}')
+        diagnostics['m2m100_batches'] = int(diagnostics.get('m2m100_batches') or 0) + 1
+    return output
+
+def _translate_argos_segments(batch: list[TimedSegment], *, source_language: str, target_language: str, diagnostics: dict[str, Any]) -> dict[int, str]:
+    if not batch:
+        return {}
+    try:
+        values = translate_argos_batch([item.text for item in batch], source_language=source_language, target_language=target_language)
+    except Exception as exc:
+        _record_error(diagnostics, f'Argos local falhou: {exc}')
+        return {}
+    output: dict[int, str] = {}
+    for item, translated in zip(batch, values):
+        if _valid_local_output(item.text, translated, target_language=target_language):
+            output[item.id] = translated.strip()
+    if output:
+        diagnostics['argos_batches'] = int(diagnostics.get('argos_batches') or 0) + 1
+    return output
+
+def _repair_cross_repetition_locally(*, segments: list[TimedSegment], drafts: dict[int, str], source_language: str, target_language: str, diagnostics: dict[str, Any], progress: ProgressCallback | None=None) -> dict[int, str]:
+    views = [TimedSegment(id=item.id, start=item.start, end=item.end, text=item.text, translated_text=str(drafts.get(item.id) or '')) for item in segments if str(drafts.get(item.id) or '').strip()]
+    repeated_ids = sorted(_subtitle_quality.cross_segment_repetition_ids(views))
+    diagnostics['local_context_retry_candidate_count'] = len(repeated_ids)
+    if not repeated_ids:
+        return {}
+    by_id = {item.id: item for item in segments}
+    repaired: dict[int, str] = {}
+    m2m_ready = bool(m2m100_status().get('available'))
+    argos_ready = bool(argos_status(source_language, target_language).get('available'))
+    if not m2m_ready and (not argos_ready):
+        return repaired
+    for index, identifier in enumerate(repeated_ids, start=1):
+        item = by_id.get(identifier)
+        if item is None:
+            continue
+        if progress and (index == 1 or index % 10 == 0):
+            progress(f'IA local: refazendo repetição com decodificação individual {index}/{len(repeated_ids)}...', 0.78 + 0.035 * (index / max(1, len(repeated_ids))))
+        value = ''
+        if m2m_ready:
+            try:
+                value = str(invoke_runtime_capability('translation', [item.text], source_language=source_language, target_language=target_language, beam_size=4)[0] or '').strip()
+            except Exception as exc:
+                _record_error(diagnostics, f'Retry contextual M2M100 falhou no segmento {identifier}: {exc}')
+        if (not value or value == str(drafts.get(identifier) or '').strip()) and argos_ready:
+            try:
+                value = str(translate_argos_batch([item.text], source_language=source_language, target_language=target_language)[0] or '').strip()
+            except Exception as exc:
+                _record_error(diagnostics, f'Retry contextual Argos falhou no segmento {identifier}: {exc}')
+        if value and value != str(drafts.get(identifier) or '').strip() and _valid_local_output(item.text, value, target_language=target_language):
+            repaired[identifier] = value
+    combined = {**drafts, **repaired}
+    final_views = [TimedSegment(id=item.id, start=item.start, end=item.end, text=item.text, translated_text=str(combined.get(item.id) or '')) for item in segments]
+    still_repeated = _subtitle_quality.cross_segment_repetition_ids(final_views)
+    for identifier in list(repaired):
+        if identifier in still_repeated:
+            repaired.pop(identifier, None)
+    diagnostics['local_context_retry_repaired_count'] = len(repaired)
+    diagnostics['local_context_retry_remaining_count'] = max(0, len(repeated_ids) - len(repaired))
+    return repaired
+
+def _review_local_drafts(*, client: OpenRouterClient, segments: list[TimedSegment], drafts: dict[int, str], source_language: str, target_language: str, glossary: list[str], diagnostics: dict[str, Any], progress: ProgressCallback | None=None, research_context: dict[str, Any] | None=None) -> dict[int, str]:
+    from novelfinder.services.translation_repair_ai import contextual_ai_repair
+
+    # Deterministic quality audit covers every subtitle. The expensive AI
+    # reviewer must only see subtitles that actually failed that audit.
+    views = [
+        TimedSegment(
+            id=item.id,
+            start=item.start,
+            end=item.end,
+            text=item.text,
+            translated_text=str(drafts.get(item.id) or ''),
+        )
+        for item in segments
+    ]
+    candidate_ids = set(_subtitle_quality.cross_segment_repetition_ids(views))
+    for item in segments:
+        translated = str(drafts.get(item.id) or '').strip()
+        issues = _subtitle_quality.translation_quality_issues(
+            item.text,
+            translated,
+            target_language=target_language,
+            duration=max(0.0, float(item.end) - float(item.start)),
+        )
+        if (not translated) or _subtitle_quality.has_blocking_quality_issue(issues):
+            candidate_ids.add(int(item.id))
+
+    candidates = [item for item in segments if int(item.id) in candidate_ids]
+    diagnostics['repair_ai_candidate_total_count'] = len(segments)
+    diagnostics['repair_ai_candidate_count'] = len(candidates)
+    diagnostics['repair_ai_selected_ids'] = sorted(candidate_ids)
+    diagnostics['repair_ai_deferred_count'] = max(0, len(segments) - len(candidates))
+    if not candidates:
+        diagnostics['repair_ai_batches'] = 0
+        diagnostics['review_batches'] = int(diagnostics.get('review_batches') or 0)
+        return {}
+
+    corrected = contextual_ai_repair(
+        client=client,
+        segments=candidates,
+        drafts=drafts,
+        source_language=source_language,
+        target_language=target_language,
+        glossary=glossary,
+        research_context=research_context,
+        progress=progress,
+        diagnostics=diagnostics,
+    )
+    diagnostics['repair_ai_repaired_count'] = len(corrected)
+    diagnostics['repair_ai_remaining_count'] = max(0, len(candidates) - len(corrected))
+    diagnostics['review_batches'] = int(diagnostics.get('review_batches') or 0) + int(diagnostics.get('repair_ai_batches') or 0)
+    return corrected
+
+def _romanize_han_for_tts(text: str) -> str:
+    if not HAN_RE.search(text):
+        return text
+    try:
+        from pypinyin import Style, lazy_pinyin
+    except Exception:
+        return text
+    pieces: list[str] = []
+    cursor = 0
+    for match in HAN_RUN_RE.finditer(text):
+        pieces.append(text[cursor:match.start()])
+        pinyin = lazy_pinyin(match.group(0), style=Style.NORMAL, errors='default')
+        pieces.append(' '.join(pinyin))
+        cursor = match.end()
+    pieces.append(text[cursor:])
+    return re.sub('\\s+', ' ', ''.join(pieces)).strip()
+
+def build_tts_text(text: str, target_language: str) -> str:
+    cleaned = re.sub('\\s+', ' ', str(text or '')).strip()
+    if target_language == 'pt-BR':
+        return _romanize_han_for_tts(cleaned)
+    return cleaned
+
+def _quality_issues(segment: TimedSegment, target_language: str) -> list[str]:
+    return _subtitle_quality.translation_quality_issues(segment.text, segment.translated_text, target_language=target_language, duration=max(0.25, segment.end - segment.start))
+
+def _classify_final_quality(segments: list[TimedSegment], target_language: str) -> dict[str, Any]:
+    """Separa falhas semânticas de avisos de legenda que não impedem TTS."""
+    blocking_count = 0
+    warning_count = 0
+    dubbable_count = 0
+    identity_preserved_count = 0
+    issue_counts: dict[str, int] = {}
+    blocking_issue_counts: dict[str, int] = {}
+    for segment in segments:
+        calculated_issues = _quality_issues(segment, target_language)
+        segment.quality_issues = unique_strings([*segment.quality_issues, *calculated_issues], limit=8)
+        for issue in segment.quality_issues:
+            category = str(issue or '').split('(', 1)[0].strip()
+            if category:
+                issue_counts[category] = issue_counts.get(category, 0) + 1
+        blocking = _subtitle_quality.has_blocking_quality_issue(segment.quality_issues)
+        real_translation = _is_real_translation(segment.text, segment.translated_text, target_language=target_language)
+        if blocking:
+            blocking_count += 1
+            segment.translation_status = 'needs_review'
+            for issue in segment.quality_issues:
+                if not _subtitle_quality.has_blocking_quality_issue([issue]):
+                    continue
+                category = str(issue or '').split('(', 1)[0].strip()
+                if category:
+                    blocking_issue_counts[category] = blocking_issue_counts.get(category, 0) + 1
+        elif segment.quality_issues:
+            warning_count += 1
+            if real_translation and (not str(segment.translation_status or '').startswith('translated')):
+                segment.translation_status = 'translated_warning'
+        elif real_translation and str(segment.translation_status or '').casefold() == 'needs_review':
+            segment.translation_status = 'translated'
+        if real_translation and (not blocking):
+            dubbable_count += 1
+            if re.sub('\\s+', ' ', segment.text).strip() == re.sub('\\s+', ' ', segment.translated_text).strip():
+                identity_preserved_count += 1
+    return {'blocking_review_count': blocking_count, 'blocking_ids': _nf11_infer_blocking_ids(blocking_count, locals(), 'C:\\NovelFinder\\data\\diagnostics\\architecture_v11\\phase2_v5\\runtime_candidates.json'), 'warning_review_count': warning_count, 'dubbable_count': dubbable_count, 'identity_preserved_count': identity_preserved_count, 'quality_issue_counts': dict(sorted(issue_counts.items())), 'blocking_quality_issue_counts': dict(sorted(blocking_issue_counts.items()))}
+
+def _is_transient_translation_error(exc: Exception) -> bool:
+    text = f'{type(exc).__name__}: {exc}'.casefold()
+    markers = ('10054', 'connectionreseterror', 'connection reset', 'connection aborted', 'connection closed', 'remoteprotocolerror', 'timeout', 'timed out', '429', 'rate limit', 'too many requests', '502', '503', '504', 'bad gateway', 'service unavailable', 'gateway timeout')
+    return any((marker in text for marker in markers))
+
+def _translation_pause_reason(diagnostics: dict[str, Any]) -> str:
+    errors = ' '.join((str(item) for item in (diagnostics.get('errors') or [])[-8:])).casefold()
+    if any((marker in errors for marker in ('10054', 'connection reset', 'connectionreseterror', 'timeout', 'timed out', '429', 'rate limit', '502', '503', '504'))):
+        return 'network_or_provider_failure'
+    if diagnostics.get('paused_due_to_provider_failures'):
+        return 'provider_failure_circuit_breaker'
+    # `_translate_argos_segments`/`_translate_m2m100_segments` tag their own
+    # recorded errors with these literal prefixes (not `*_unavailable`: the
+    # package was found, but calling it failed — e.g. no language model
+    # installed) — a real, local, actionable cause, not a provider issue.
+    if 'argos local falhou' in errors or 'm2m100 local falhou' in errors:
+        return 'local_translation_engine_failed'
+    return 'provider_returned_no_translation'
+
+def _local_engines_exhausted(engine: str, diagnostics: dict[str, Any]) -> bool:
+    """Every local engine this `engine` choice actually tries came back
+    unavailable. `engine == 'argos'` never attempts m2m100 at all (only
+    'auto'/'m2m100' do, above), so requiring `m2m100_unavailable` there — as
+    the one caller of this used to — could never be true and always fell
+    through to a generic, misleading reason (OBS-05)."""
+    if engine not in {'auto', 'm2m100', 'argos'}:
+        return False
+    if engine == 'argos':
+        return bool(diagnostics.get('argos_unavailable'))
+    return bool(diagnostics.get('m2m100_unavailable') and diagnostics.get('argos_unavailable'))
+
+def _translate_tagged_batch_resilient(*, client: OpenRouterClient, batch: list[TimedSegment], source_language: str, target_language: str, glossary: list[str], diagnostics: dict[str, Any], label: str) -> dict[int, str]:
+    maximum_attempts = max(1, min(3, int(os.getenv('NOVELFINDER_TRANSLATION_NETWORK_ATTEMPTS', '2'))))
+    base_delay = max(0.0, min(8.0, float(os.getenv('NOVELFINDER_TRANSLATION_RETRY_DELAY', '1.5') or 0)))
+    last_error: Exception | None = None
+    for attempt in range(1, maximum_attempts + 1):
+        try:
+            output, _ = _translate_tagged_batch(client=client, batch=batch, source_language=source_language, target_language=target_language, glossary=glossary)
+            return output
+        except Exception as exc:
+            last_error = exc
+            _record_error(diagnostics, f'{label}, tentativa {attempt}/{maximum_attempts}: {exc}')
+            if attempt >= maximum_attempts or not _is_transient_translation_error(exc):
+                break
+            delay = min(12.0, base_delay * 2 ** (attempt - 1))
+            diagnostics['network_retry_count'] = int(diagnostics.get('network_retry_count') or 0) + 1
+            if delay > 0:
+                time.sleep(delay)
+    if last_error:
+        diagnostics['last_provider_error'] = str(last_error)[:1600]
+    return {}
+
+def _source_is_english_for_english_target(segments: list[TimedSegment], target_language: str) -> bool:
+    """Recognize a transcript that is already English without weakening QC.
+
+    This is intentionally a whole-transcript decision. Short segments, names,
+    codes and isolated Latin text never change the detected source language by
+    themselves. Portuguese and CJK evidence keeps the normal translation path.
+    """
+    if str(target_language or '').casefold().split('-', 1)[0] != 'en':
+        return False
+    english_words = {'the', 'you', 'your', 'he', 'she', 'his', 'her', 'what', 'why', 'how', 'are', 'is', 'was', 'were', 'have', 'has', 'had', 'will', 'would', 'could', 'should', 'not', 'this', 'that', 'these', 'those', 'with', 'from', 'for', 'into', 'about', 'who', 'when', 'where', 'they', 'them', 'their', 'our', 'we', 'my', 'it', 'its', 'of', 'to', 'and', 'but'}
+    portuguese_words = {'que', 'nao', 'voce', 'voces', 'ele', 'ela', 'isso', 'este', 'esta', 'uma', 'para', 'com', 'como', 'por', 'seu', 'sua', 'meu', 'minha', 'nos', 'eles', 'elas', 'foi', 'sao', 'tinha', 'tem', 'mais', 'mas', 'dos', 'das', 'muito', 'ainda', 'agora'}
+    joined = ' '.join((str(segment.text or '') for segment in segments))
+    if not joined.strip():
+        return False
+    import unicodedata
+    folded = ''.join((character for character in unicodedata.normalize('NFKD', joined.casefold()) if not unicodedata.combining(character)))
+    words = re.findall("[a-z']+", folded)
+    if len(words) < 15:
+        return False
+    latin_characters = len(re.findall('[a-z]', folded))
+    cjk_characters = len(re.findall('[\\u3400-\\u9fff]', joined))
+    if cjk_characters > max(3, int(latin_characters * 0.02)):
+        return False
+    english_hits = sum((word in english_words for word in words))
+    portuguese_hits = sum((word in portuguese_words for word in words))
+    return english_hits >= max(4, int(len(words) * 0.08)) and english_hits >= max(4, int(portuguese_hits * 1.6))
+
+def translate_segments(*, client: OpenRouterClient | None, segments: list[TimedSegment], source_language: str, target_language: str, result: dict[str, Any] | None=None, progress: ProgressCallback | None=None, diagnostics: dict[str, Any] | None=None, checkpoint_path: Path | None=None, checkpoint_db_path: Path | None=None, resume: bool=True, memory_path: Path | None=None, translation_engine: str='openrouter', review_with_openrouter: bool=False, legacy_translation_paths: list[Path] | None=None, local_batch_size: int=8, evolutionary_memory_path: Path | None=None, repair_research_context: dict[str, Any] | None=None) -> list[TimedSegment]:
+    try:
+        from novelfinder.services.unified_observability import emit as _obs_emit
+        _obs_emit('stage', 'translation', 'translate_segments', target_language=target_language, engine=translation_engine, segment_count=len(segments))
+    except Exception:
+        pass
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics.update({'json_batches': 0, 'tagged_text_batches': 0, 'fallback_batches': 0, 'm2m100_batches': 0, 'm2m100_rejected_quality': 0, 'm2m100_quality_retries': 0, 'm2m100_quality_recovered': 0, 'argos_batches': 0, 'review_batches': 0, 'errors': [], 'error_count': 0, 'checkpoint_used': False, 'legacy_import_count': 0, 'legacy_import_files': [], 'paused_due_to_provider_failures': False, 'local_fallback_count': 0, 'network_retry_count': 0, 'new_segments_translated': 0, 'checkpoint_preserved': False, 'checkpoint_revalidated_count': 0, 'legacy_revalidated_count': 0, 'identity_preserved_count': 0, 'pause_reason': '', 'selected_engine': translation_engine, 'backend_status': translation_backend_status()})
+    if not segments:
+        return []
+    if _source_is_english_for_english_target(segments, target_language):
+        diagnostics['detected_source_language'] = 'en-US'
+        diagnostics['source_language_detection_mode'] = 'english_stopword_consensus'
+        source_language = target_language
+    diagnostics['target_language'] = target_language
+    if source_language == target_language and str(target_language).casefold().startswith(('pt', 'en', 'es', 'fr', 'de', 'it')):
+        joined_source = ' '.join(str(s.text or '') for s in segments)
+        if len(re.findall('[\u3400-\u9fff]', joined_source)) > 3:
+            diagnostics.update(status='blocked', safe_for_full_dubbing=False, pause_reason='source_language_content_mismatch')
+            raise ValueError('SOURCE_LANGUAGE_CONTENT_MISMATCH: Chinese content cannot use Latin-language identity mode')
+    if source_language == target_language:
+        for segment in segments:
+            segment.translated_text = segment.text
+            segment.translation_status = 'translated'
+            segment.tts_text = build_tts_text(segment.text, target_language)
+        diagnostics.update({'translated_count': len(segments), 'original_fallback_count': 0, 'coverage_percent': 100.0, 'status': 'complete', 'safe_for_full_dubbing': True, 'mode': 'identity', 'dubbable_count': len(segments)})
+        try:
+            from novelfinder.services.quality_gate_engine import translation_report
+            diagnostics['quality_gate'] = translation_report(segments)
+            from novelfinder.services.translation_dubbing_engine_v2 import translation_repair_plan as _f6_repair_plan, checkpoint_translation_segments as _f6_checkpoint_translation
+            diagnostics['foundation6_repair_plan'] = _f6_repair_plan(segments)
+            if checkpoint_path is not None:
+                _f6_path = checkpoint_path.with_name(checkpoint_path.stem + '_segments_v2.json')
+                diagnostics['foundation6_segment_checkpoint'] = _f6_checkpoint_translation(segments, _f6_path, target_language)
+        except Exception as exc:
+            diagnostics['quality_gate_error'] = str(exc)
+        return segments
+    engine = str(translation_engine or 'auto').casefold()
+    if engine not in {'auto', 'm2m100', 'argos', 'openrouter'}:
+        engine = 'auto'
+    diagnostics['selected_engine'] = engine
+    fingerprint = _translation_fingerprint(segments, source_language, target_language)
+    translated_by_id: dict[int, str] = {}
+    statuses: dict[int, str] = {}
+    source_by_id = {int(item.id): str(item.text or '') for item in segments}
+    store: TranslationStore | None = None
+    if checkpoint_db_path is not None:
+        try:
+            store = TranslationStore(checkpoint_db_path)
+            store.begin_run(fingerprint=fingerprint, source_language=source_language, target_language=target_language)
+            if resume:
+                db_translations, db_statuses = store.load(fingerprint)
+                for identifier, value in db_translations.items():
+                    source = source_by_id.get(identifier, '')
+                    restored_value = str(value or '').strip()
+                    restored_status = str(db_statuses.get(identifier) or 'translated').casefold()
+                    recovered = _subtitle_quality.recover_leaked_translation_draft(restored_value)
+                    if recovered and source and _valid_local_output(source, recovered, target_language=target_language):
+                        restored_value = recovered
+                        restored_status = 'translated_recovered_prompt_leak'
+                        diagnostics['recovered_prompt_leak_count'] = int(diagnostics.get('recovered_prompt_leak_count') or 0) + 1
+                    current_valid = bool(source and _valid_local_output(source, restored_value, target_language=target_language))
+                    if current_valid:
+                        translated_by_id[identifier] = restored_value
+                        if restored_status == 'needs_review':
+                            statuses[identifier] = 'translated_revalidated'
+                            diagnostics['checkpoint_revalidated_count'] = int(diagnostics.get('checkpoint_revalidated_count') or 0) + 1
+                        else:
+                            statuses[identifier] = restored_status
+                    elif restored_status == 'needs_review':
+                        diagnostics['quarantined_checkpoint_review_count'] = int(diagnostics.get('quarantined_checkpoint_review_count') or 0) + 1
+                diagnostics['checkpoint_db_used'] = bool(translated_by_id)
+        except Exception as exc:
+            diagnostics['checkpoint_db_error'] = str(exc)[:600]
+            store = None
+    checkpoint = _load_json_dict(checkpoint_path) if resume else {}
+    if checkpoint.get('fingerprint') == fingerprint:
+        checkpoint_statuses = checkpoint.get('statuses') or {}
+        for key, value in (checkpoint.get('translations') or {}).items():
+            try:
+                identifier = int(key)
+            except (TypeError, ValueError):
+                continue
+            translated = str(value or '').strip()
+            source = source_by_id.get(identifier, '')
+            restored_status = str(checkpoint_statuses.get(str(identifier)) or checkpoint_statuses.get(identifier) or 'translated').casefold()
+            recovered = _subtitle_quality.recover_leaked_translation_draft(translated)
+            if recovered and source and _valid_local_output(source, recovered, target_language=target_language):
+                translated = recovered
+                restored_status = 'translated_recovered_prompt_leak'
+                diagnostics['recovered_prompt_leak_count'] = int(diagnostics.get('recovered_prompt_leak_count') or 0) + 1
+            current_valid = bool(translated and identifier not in translated_by_id and source and _valid_local_output(source, translated, target_language=target_language))
+            if current_valid:
+                translated_by_id[identifier] = translated
+                if restored_status == 'needs_review':
+                    statuses[identifier] = 'translated_revalidated'
+                    diagnostics['checkpoint_revalidated_count'] = int(diagnostics.get('checkpoint_revalidated_count') or 0) + 1
+            elif restored_status == 'needs_review':
+                diagnostics['quarantined_checkpoint_review_count'] = int(diagnostics.get('quarantined_checkpoint_review_count') or 0) + 1
+        for key, value in (checkpoint.get('statuses') or {}).items():
+            try:
+                identifier = int(key)
+                if identifier in translated_by_id:
+                    statuses.setdefault(identifier, str(value))
+            except (TypeError, ValueError):
+                pass
+        diagnostics['checkpoint_used'] = bool(translated_by_id)
+    imported, imported_statuses, imported_files = import_legacy_translations(legacy_translation_paths or [], segments=segments, source_language=source_language, target_language=target_language)
+    for identifier, text in imported.items():
+        if identifier not in translated_by_id:
+            translated_by_id[identifier] = text
+            statuses[identifier] = imported_statuses.get(identifier, 'translated_imported')
+    diagnostics['legacy_import_count'] = len(imported)
+    diagnostics['legacy_revalidated_count'] = sum((1 for status in imported_statuses.values() if str(status).casefold() == 'translated_imported_revalidated'))
+    diagnostics['legacy_import_files'] = imported_files
+    checkpoint_translated_count = len(translated_by_id)
+    diagnostics['checkpoint_translated_count'] = checkpoint_translated_count
+    diagnostics['checkpoint_preserved'] = bool(checkpoint_path and (checkpoint_path.is_file() or translated_by_id))
+    memory = _load_json_dict(memory_path)
+    memory_entries = memory.get('entries') if isinstance(memory.get('entries'), dict) else {}
+    for segment in segments:
+        remembered = str(memory_entries.get(segment.text) or '').strip()
+        if remembered and segment.id not in translated_by_id and _valid_local_output(segment.text, remembered, target_language=target_language):
+            translated_by_id[segment.id] = remembered
+            statuses[segment.id] = 'translated_memory'
+    evolutionary_memory: EvolutionaryMemory | None = None
+    evolutionary_work_key = work_key_from_result(result)
+    if evolutionary_memory_path is not None:
+        try:
+            evolutionary_memory = EvolutionaryMemory(evolutionary_memory_path)
+            global_hits = evolutionary_memory.lookup_translations([item.text for item in segments if item.id not in translated_by_id], source_language=source_language, target_language=target_language, work_key=evolutionary_work_key)
+            accepted_hits = 0
+            for segment in segments:
+                remembered = str(global_hits.get(segment.text) or '').strip()
+                if remembered and segment.id not in translated_by_id and _valid_local_output(segment.text, remembered, target_language=target_language):
+                    translated_by_id[segment.id] = remembered
+                    statuses[segment.id] = 'translated_evolutionary_memory'
+                    accepted_hits += 1
+            diagnostics['evolutionary_memory_hits'] = accepted_hits
+            diagnostics['evolutionary_memory_path'] = str(evolutionary_memory_path)
+        except Exception as exc:
+            diagnostics['evolutionary_memory_error'] = str(exc)[:700]
+            evolutionary_memory = None
+    cached_views: list[TimedSegment] = []
+    for segment in segments:
+        restored = str(translated_by_id.get(segment.id) or '').strip()
+        if not restored:
+            continue
+        cached_views.append(TimedSegment(id=segment.id, start=segment.start, end=segment.end, text=segment.text, translated_text=restored, translation_status=statuses.get(segment.id, 'translated_cache'), source_segment_id=segment.source_segment_id, source_piece_index=segment.source_piece_index))
+    quarantined_cached_ids = _subtitle_quality.cross_segment_repetition_ids(cached_views)
+    for identifier in quarantined_cached_ids:
+        rejected = str(translated_by_id.pop(identifier, '') or '')
+        statuses.pop(identifier, None)
+        source = source_by_id.get(identifier, '')
+        if source and str(memory_entries.get(source) or '') == rejected:
+            memory_entries.pop(source, None)
+    diagnostics['quarantined_cached_repetition_count'] = len(quarantined_cached_ids)
+    diagnostics['quarantined_cached_segment_ids'] = sorted(quarantined_cached_ids)[:500]
+    initial_translated_count = len(translated_by_id)
+    diagnostics['initial_translated_count'] = initial_translated_count
+    glossary = unique_strings(
+        [*_domain_translation_glossary(source_language, target_language), *_glossary_from_result(result)],
+        limit=100,
+    )
+
+    def pending_segments() -> list[TimedSegment]:
+        return [item for item in segments if item.id not in translated_by_id]
+    pending = pending_segments()
+    diagnostics['pending_at_start'] = len(pending)
+    if progress:
+        progress(f'{len(translated_by_id)}/{len(segments)} traduções seguras recuperadas; {len(pending)} pendentes.', 0.02)
+    if engine == 'auto' and source_language.casefold().startswith('es') and target_language.casefold().startswith('pt') and pending:
+        if progress:
+            progress('Traduzindo espanhol→português com NLLB local...', 0.03)
+        values = {item.id: value for item, value in zip(pending, translate_nllb_batch([item.text for item in pending], source_language=source_language, target_language=target_language))}
+        translated_by_id.update(values)
+        for identifier in values:
+            statuses[identifier] = 'translated_nllb'
+        pending = pending_segments()
+    use_m2m100 = engine in {'auto', 'm2m100'}
+    if use_m2m100 and pending:
+        if progress:
+            progress('Traduzindo localmente com M2M100...', 0.03)
+        if m2m100_status().get('available'):
+            local_batches = _batch_segments(pending, maximum_chars=2800, maximum_items=max(1, local_batch_size))
+            for index, batch in enumerate(local_batches, start=1):
+                if progress:
+                    progress(f'M2M100 local {index}/{len(local_batches)} · {len(translated_by_id)}/{len(segments)} salvos...', 0.03 + 0.7 * ((index - 1) / max(1, len(local_batches))))
+                values = _translate_m2m100_segments(batch, source_language=source_language, target_language=target_language, batch_size=local_batch_size, diagnostics=diagnostics)
+                translated_by_id.update(values)
+                for identifier in values:
+                    statuses[identifier] = 'translated_m2m100'
+                    source = next((item.text for item in batch if item.id == identifier), '')
+                    if source:
+                        memory_entries[source] = values[identifier]
+                _persist_translation_checkpoint(checkpoint_path=checkpoint_path, store=store, fingerprint=fingerprint, translations=translated_by_id, statuses=statuses, diagnostics=diagnostics, source_by_id=source_by_id)
+        else:
+            diagnostics['m2m100_unavailable'] = True
+    pending = pending_segments()
+    use_argos = engine in {'auto', 'm2m100', 'argos'}
+    if use_argos and pending:
+        if progress:
+            progress('Recuperando pendentes com Argos local...', 0.75)
+        if argos_status(source_language, target_language).get('available'):
+            for batch in _batch_segments(pending, maximum_chars=1600, maximum_items=24):
+                values = _translate_argos_segments(batch, source_language=source_language, target_language=target_language, diagnostics=diagnostics)
+                translated_by_id.update(values)
+                for identifier in values:
+                    statuses[identifier] = 'translated_argos'
+                    source = next((item.text for item in batch if item.id == identifier), '')
+                    if source:
+                        memory_entries[source] = values[identifier]
+                diagnostics['local_fallback_count'] += len(values)
+                _persist_translation_checkpoint(checkpoint_path=checkpoint_path, store=store, fingerprint=fingerprint, translations=translated_by_id, statuses=statuses, diagnostics=diagnostics, source_by_id=source_by_id)
+        else:
+            diagnostics['argos_unavailable'] = True
+    pending = pending_segments()
+    use_openrouter_translation = bool(engine == 'openrouter' or (engine == 'auto' and pending and (client is not None)))
+    if use_openrouter_translation and pending:
+        if client is None:
+            _record_error(diagnostics, 'OpenRouter não foi configurado para a tradução.')
+        else:
+            prefer_tagged_text = str(getattr(client, 'model', '')).casefold() == 'openrouter/free'
+            max_items = 18 if prefer_tagged_text else 28
+            batches = _batch_segments(pending, maximum_items=max_items, maximum_chars=2200 if prefer_tagged_text else 3200)
+            consecutive_failures = 0
+            failure_budget = policy_dynamic_value('dyn_36cffeb219bc4db18e511b7b', max(3, int(os.getenv('NOVELFINDER_TRANSLATION_FAILURE_BUDGET', '8'))))
+            for batch_index, batch in enumerate(batches, start=1):
+                if progress:
+                    progress(f'OpenRouter {batch_index}/{len(batches)} · {len(translated_by_id)}/{len(segments)} salvos...', 0.04 + 0.9 * ((batch_index - 1) / max(1, len(batches))))
+                batch_output: dict[int, str] = {}
+                if not prefer_tagged_text:
+                    try:
+                        response = client.chat_json(system=_translation_system(source_language, target_language), user=_build_translation_prompt(batch, source_language=source_language, target_language=target_language, glossary=glossary), schema=TRANSLATION_SCHEMA, schema_name='novelfinder_translation', max_tokens=max(1600, int(sum((len(item.text) for item in batch)) * 2.7)), temperature=0.05)
+                        batch_output = _parse_translation_response(response)
+                        diagnostics['json_batches'] += 1
+                    except Exception as exc:
+                        _record_error(diagnostics, f'Bloco {batch_index}: JSON indisponível: {exc}')
+                if not batch_output:
+                    batch_output = _translate_tagged_batch_resilient(client=client, batch=batch, source_language=source_language, target_language=target_language, glossary=glossary, diagnostics=diagnostics, label=f'Bloco {batch_index}: provedor')
+                    if batch_output:
+                        diagnostics['tagged_text_batches'] += 1
+                        diagnostics['fallback_batches'] += int(not prefer_tagged_text)
+                expected_ids = {item.id for item in batch}
+                valid_output = {identifier: str(value).strip() for identifier, value in batch_output.items() if identifier in expected_ids and _valid_local_output(next((item.text for item in batch if item.id == identifier), ''), str(value), target_language=target_language)}
+                if valid_output:
+                    consecutive_failures = 0
+                    translated_by_id.update(valid_output)
+                    for identifier in valid_output:
+                        statuses[identifier] = 'translated_openrouter'
+                    for item in batch:
+                        if item.id in valid_output:
+                            memory_entries[item.text] = valid_output[item.id]
+                else:
+                    consecutive_failures += 1
+                    if consecutive_failures >= failure_budget:
+                        diagnostics['paused_due_to_provider_failures'] = True
+                        _record_error(diagnostics, 'Tradução pausada pelo disjuntor após falhas consecutivas.')
+                        _persist_translation_checkpoint(checkpoint_path=checkpoint_path, store=store, fingerprint=fingerprint, translations=translated_by_id, statuses=statuses, diagnostics=diagnostics, source_by_id=source_by_id, force_json=True)
+                        break
+                _persist_translation_checkpoint(checkpoint_path=checkpoint_path, store=store, fingerprint=fingerprint, translations=translated_by_id, statuses=statuses, diagnostics=diagnostics, source_by_id=source_by_id)
+    local_context_repairs = _repair_cross_repetition_locally(segments=segments, drafts=translated_by_id, source_language=source_language, target_language=target_language, diagnostics=diagnostics, progress=progress)
+    for identifier, value in local_context_repairs.items():
+        translated_by_id[identifier] = value
+        statuses[identifier] = 'translated_local_context_retry'
+    if local_context_repairs:
+        _persist_translation_checkpoint(checkpoint_path=checkpoint_path, store=store, fingerprint=fingerprint, translations=translated_by_id, statuses=statuses, diagnostics=diagnostics, source_by_id=source_by_id)
+    if review_with_openrouter and client is not None and (engine != 'openrouter'):
+        if progress:
+            progress('Revisando somente trechos problemáticos...', 0.94)
+        corrected = _review_local_drafts(client=client, segments=segments, drafts=translated_by_id, source_language=source_language, target_language=target_language, glossary=glossary, diagnostics=diagnostics, progress=progress, research_context=repair_research_context)
+        for identifier, value in corrected.items():
+            translated_by_id[identifier] = value
+            statuses[identifier] = 'translated_repair_ai'
+        _persist_translation_checkpoint(checkpoint_path=checkpoint_path, store=store, fingerprint=fingerprint, translations=translated_by_id, statuses=statuses, diagnostics=diagnostics, source_by_id=source_by_id)
+    missing: list[int] = []
+    for segment in segments:
+        translated = str(translated_by_id.get(segment.id) or '').strip()
+        if translated:
+            segment.translated_text = translated
+            segment.translation_status = statuses.get(segment.id, 'translated')
+        else:
+            missing.append(segment.id)
+            segment.translated_text = segment.text
+            segment.translation_status = 'needs_review'
+            segment.quality_issues = ['segmento ainda não traduzido']
+        segment.tts_text = build_tts_text(segment.translated_text, target_language)
+    quality_summary = _classify_final_quality(segments, target_language)
+    cross_repetition = _subtitle_quality.cross_segment_repetition_ids(segments)
+    if cross_repetition:
+        for segment in segments:
+            if int(segment.id) not in cross_repetition:
+                continue
+            segment.quality_issues = unique_strings([*segment.quality_issues, 'repetição degenerada entre segmentos'], limit=8)
+            segment.translation_status = 'needs_review'
+        quality_summary = _classify_final_quality(segments, target_language)
+    diagnostics['cross_segment_repetition_count'] = len(cross_repetition)
+    needs_review = int(quality_summary['blocking_review_count'])
+    warning_review_count = int(quality_summary['warning_review_count'])
+    dubbable_count = int(quality_summary['dubbable_count'])
+    translated_count = len(segments) - len(missing)
+    new_segments_translated = max(0, len(translated_by_id) - initial_translated_count)
+    coverage = round(translated_count * 100 / max(1, len(segments)), 2)
+    paused = bool(diagnostics.get('paused_due_to_provider_failures') or (missing and new_segments_translated == 0 and diagnostics.get('error_count')))
+    if coverage >= 99.5 and needs_review == 0:
+        status = 'complete'
+    elif translated_count and (not paused):
+        status = 'partial'
+    else:
+        status = 'paused'
+    safe = bool(coverage >= 95.0 and dubbable_count >= int(len(segments) * 0.95) and (needs_review <= max(5, int(len(segments) * 0.05))))
+    pause_reason = ''
+    if status == 'paused':
+        if not use_openrouter_translation and _local_engines_exhausted(engine, diagnostics):
+            pause_reason = 'local_translation_engine_unavailable'
+        else:
+            pause_reason = _translation_pause_reason(diagnostics)
+    used_modes: list[str] = []
+    if diagnostics['m2m100_batches']:
+        used_modes.append('m2m100')
+    if diagnostics['argos_batches']:
+        used_modes.append('argos')
+    if diagnostics['json_batches'] or diagnostics['tagged_text_batches']:
+        used_modes.append('openrouter')
+    if diagnostics['review_batches']:
+        used_modes.append('openrouter_review')
+    mode = 'hybrid_' + '_'.join(used_modes) if len(used_modes) > 1 else used_modes[0] if used_modes else 'paused'
+    if mode == 'openrouter' and diagnostics.get('tagged_text_batches') and (not diagnostics.get('json_batches')):
+        mode = 'tagged_text_fallback'
+    diagnostics.update({'translated_count': translated_count, 'new_segments_translated': new_segments_translated, 'original_fallback_count': len(missing), 'pending_count': len(missing), 'coverage_percent': coverage, 'needs_review_count': needs_review, 'blocking_review_count': needs_review, 'blocking_ids': _nf11_infer_blocking_ids(needs_review, locals(), 'C:\\NovelFinder\\data\\diagnostics\\architecture_v11\\phase2_v5\\runtime_candidates.json'), 'warning_review_count': warning_review_count, 'quality_issue_counts': quality_summary['quality_issue_counts'], 'blocking_quality_issue_counts': quality_summary['blocking_quality_issue_counts'], 'dubbable_count': dubbable_count, 'identity_preserved_count': int(quality_summary.get('identity_preserved_count') or 0), 'status': status, 'translation_status': status, 'pause_reason': pause_reason, 'checkpoint_preserved': bool(checkpoint_path), 'safe_for_full_dubbing': safe, 'resume_available': bool(checkpoint_path and (missing or needs_review)), 'mode': mode, 'checkpoint_mode': True})
+    for segment in segments:
+        if str(segment.translation_status or '').casefold() == 'needs_review':
+            statuses[int(segment.id)] = 'needs_review'
+            memory_entries.pop(str(segment.text or ''), None)
+    if memory_path:
+        memory_path.parent.mkdir(parents=True, exist_ok=True)
+        items = list(memory_entries.items())[-50000:]
+        write_state_json(memory_path, {'version': '0.9.1.3', 'source_language': source_language, 'target_language': target_language, 'entries': dict(items)}, domain='translation_memory', critical=True)
+    if evolutionary_memory is not None:
+        try:
+            diagnostics['evolutionary_memory_saved'] = evolutionary_memory.ingest_translation_segments(segments, source_language=source_language, target_language=target_language, work_key=evolutionary_work_key, engine=mode)
+            diagnostics['evolutionary_memory_summary'] = evolutionary_memory.summary()
+        except Exception as exc:
+            diagnostics['evolutionary_memory_write_error'] = str(exc)[:700]
+    _persist_translation_checkpoint(checkpoint_path=checkpoint_path, store=store, fingerprint=fingerprint, translations=translated_by_id, statuses=statuses, diagnostics=diagnostics, source_by_id=source_by_id, force_json=True)
+    if store is not None:
+        try:
+            store.finish_run(fingerprint=fingerprint, status=status, diagnostics=diagnostics)
+            diagnostics['checkpoint_db_summary'] = store.summary(fingerprint)
+        except Exception as exc:
+            diagnostics['checkpoint_db_finish_error'] = str(exc)[:600]
+    try:
+        from novelfinder.services.quality_gate_engine import translation_report as _f6_quality_report
+        from novelfinder.services.translation_dubbing_engine_v2 import translation_repair_plan as _f6_repair_plan, checkpoint_translation_segments as _f6_checkpoint_translation
+        diagnostics['quality_gate'] = _f6_quality_report(segments)
+        diagnostics['foundation6_repair_plan'] = _f6_repair_plan(segments)
+        if checkpoint_path is not None:
+            _f6_path = checkpoint_path.with_name(checkpoint_path.stem + '_segments_v2.json')
+            diagnostics['foundation6_segment_checkpoint'] = _f6_checkpoint_translation(segments, _f6_path, target_language)
+    except Exception as exc:
+        diagnostics['foundation6_error'] = str(exc)[:700]
+    if progress:
+        if status == 'paused':
+            progress(f'Tradução pausada com checkpoint preservado: {coverage:.1f}% e {len(missing)} pendentes.', 1.0)
+        else:
+            progress(f'Tradução {status}: {coverage:.1f}% pelo motor {mode}.', 1.0)
+    return segments
+
+def source_transcript_fingerprint(transcript_path: Path) -> str:
+    """Stable identity of the exact transcript text + timing sidecar used."""
+    import hashlib
+    path = Path(transcript_path)
+    digest = hashlib.sha256()
+    for candidate in (path, path.with_suffix(".segments.json")):
+        digest.update(candidate.name.encode("utf-8"))
+        digest.update(b"\0")
+        if candidate.is_file():
+            digest.update(candidate.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _semantic_translation_first_for_output(output_dir: Path, source_language: str, target_language: str) -> bool:
+    """Use whole source utterances for modern and heavily fragmented legacy projects.
+
+    Legacy refined-subtitle checkpoints are not authoritative for semantic-v2
+    because their numeric IDs can collide with whole-utterance IDs.
+    """
+    output_dir = Path(output_dir)
+    pattern = f"*{source_language}_para_{target_language}*.json"
+    candidates = sorted(output_dir.glob(pattern), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+    for path in candidates:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        diagnostics = payload.get("translation_diagnostics") or {} if isinstance(payload, dict) else {}
+        if str(payload.get("translation_semantic_version") or diagnostics.get("translation_semantic_version") or "") == SEMANTIC_TRANSLATION_VERSION:
+            return True
+        try:
+            refined = int(payload.get("segment_count") or len(payload.get("segments") or []))
+            source = int(payload.get("source_segment_count") or diagnostics.get("source_segment_count") or 0)
+        except Exception:
+            refined, source = 0, 0
+        # More than 20% extra display fragments means translation-by-fragment
+        # materially risks broken syntax and must migrate to semantic-v2.
+        if source > 0 and refined >= max(source + 100, int(source * 1.20)):
+            return True
+    return not candidates
+
+
+def save_translation_artifacts(*, transcript_path: Path, output_dir: Path, client: OpenRouterClient | None, source_language: str, target_language: str, result: dict[str, Any] | None=None, progress: ProgressCallback | None=None, resume: bool=True, translation_engine: str='auto', review_with_openrouter: bool=False, legacy_translation_paths: list[Path] | None=None, local_batch_size: int=8, smart_subtitles: bool=True, subtitle_max_segment_seconds: float=8.0, subtitle_max_source_chars: int=52, scene_analysis_path: Path | None=None, evolutionary_memory_path: Path | None=None, repair_research_context: dict[str, Any] | None=None) -> dict[str, Any]:
+    from novelfinder.services.diagnostics import diagnostic_span as _nf_translation_span
+    from novelfinder.services.scene_analysis import scene_boundaries_from_report
+    from novelfinder.services.translation_repair_ai import TRANSLATION_REPAIR_AI_VERSION
+    if progress:
+        progress('Preparando transcrição e checkpoints...', 0.005)
+    transcript = transcript_path.read_text(encoding='utf-8')
+    source_transcript_fp = source_transcript_fingerprint(transcript_path)
+    scene_boundaries = scene_boundaries_from_report(scene_analysis_path)
+    semantic_translation_first = _semantic_translation_first_for_output(output_dir, source_language, target_language)
+    segments = parse_timed_transcript(
+        transcript, sidecar_path=transcript_path.with_suffix('.segments.json'),
+        refine_for_subtitles=bool(smart_subtitles and not semantic_translation_first),
+        source_language=source_language, max_segment_seconds=max(2.0, float(subtitle_max_segment_seconds)),
+        max_source_chars=max(16, int(subtitle_max_source_chars)), scene_boundaries=scene_boundaries,
+    )
+    if not segments:
+        raise RuntimeError('A transcrição não possui linhas com timestamps reconhecíveis.')
+    if progress:
+        progress('Carregando memória e traduções anteriores...', 0.015)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    base_stem = f'{transcript_path.stem}_{source_language}_para_{target_language}'
+    stem = f'{base_stem}.semantic_v2' if semantic_translation_first else base_stem
+    checkpoint_path = output_dir / f'{stem}.checkpoint.json'
+    checkpoint_db_path = output_dir / f'{stem}.checkpoint.sqlite'
+    memory_path = output_dir / f'translation_memory_{source_language}_{target_language}.json'
+    text_path = output_dir / f'{stem}.txt'
+    srt_path = output_dir / f'{stem}.srt'
+    bilingual_srt_path = output_dir / f'{stem}_bilingue.srt'
+    vtt_path = output_dir / f'{stem}.vtt'
+    ass_path = output_dir / f'{stem}.ass'
+    json_path = output_dir / f'{stem}.json'
+    repair_ai_report_path = output_dir / f'{stem}.repair_ai_report.json'
+    import_paths: list[Path] = []
+    if semantic_translation_first:
+        # Semantic-v2 may resume only its own artifacts. Importing legacy
+        # refined-fragment IDs can silently attach a partial translation to a
+        # complete utterance with the same integer ID.
+        if json_path.is_file():
+            import_paths.append(json_path)
+    else:
+        for path in legacy_translation_paths or []:
+            if path not in import_paths:
+                import_paths.append(path)
+        if json_path.is_file():
+            import_paths.append(json_path)
+        for path in output_dir.glob(f'*{source_language}_para_{target_language}*.json'):
+            if path not in import_paths:
+                import_paths.append(path)
+    diagnostics: dict[str, Any] = {'smart_subtitles': bool(smart_subtitles), 'semantic_translation_first': bool(semantic_translation_first), 'translation_semantic_version': SEMANTIC_TRANSLATION_VERSION if semantic_translation_first else 'legacy-fragment-v1', 'source_transcript_fingerprint': source_transcript_fp, 'source_segment_count': len({int(item.source_segment_id or item.id) for item in segments}), 'refined_segment_count': len(segments), 'subtitle_max_segment_seconds': float(subtitle_max_segment_seconds), 'subtitle_max_source_chars': int(subtitle_max_source_chars), 'scene_aware_segmentation': bool(scene_boundaries), 'scene_boundary_count': len(scene_boundaries)}
+    with _nf_translation_span('translation.translate_segments'):
+        translated = translate_segments(client=client, segments=segments, source_language=source_language, target_language=target_language, result=result, progress=progress, diagnostics=diagnostics, checkpoint_path=checkpoint_path, checkpoint_db_path=checkpoint_db_path, resume=resume, memory_path=memory_path, translation_engine=translation_engine, review_with_openrouter=review_with_openrouter, legacy_translation_paths=import_paths, local_batch_size=local_batch_size, evolutionary_memory_path=evolutionary_memory_path, repair_research_context=repair_research_context)
+    content_fingerprint = policy_dynamic_value('dyn_58e5752a66bfeb88a9c2f774', _subtitle_quality.translation_content_fingerprint(translated, target_language=target_language))
+    diagnostics['translation_quality_version'] = _subtitle_quality.TRANSLATION_QUALITY_VERSION
+    diagnostics['translation_content_fingerprint'] = content_fingerprint
+    if diagnostics.get('repair_ai_version'):
+        repair_report = {
+            'version': TRANSLATION_REPAIR_AI_VERSION,
+            'backend': str(diagnostics.get('repair_ai_backend') or 'not_used'),
+            'quality_tier': str(diagnostics.get('repair_ai_quality_tier') or 'deterministic'),
+            'candidate_count': int(diagnostics.get('repair_ai_candidate_count') or 0),
+            'candidate_total_count': int(diagnostics.get('repair_ai_candidate_total_count') or diagnostics.get('repair_ai_candidate_count') or 0),
+            'selected_ids': list(diagnostics.get('repair_ai_selected_ids') or [])[:500],
+            'deferred_count': int(diagnostics.get('repair_ai_deferred_count') or 0),
+            'repaired_count': int(diagnostics.get('repair_ai_repaired_count') or 0),
+            'remaining_count': int(diagnostics.get('repair_ai_remaining_count') or 0),
+            'batches': int(diagnostics.get('repair_ai_batches') or 0),
+            'failed_batches': int(diagnostics.get('repair_ai_failed_batches') or 0),
+            'budget_exceeded': bool(diagnostics.get('repair_ai_budget_exceeded')),
+            'rejected_quality': list(diagnostics.get('repair_ai_rejected_quality') or [])[:500],
+            'blocking_ids': list(diagnostics.get('blocking_ids') or _nf11_v6_infer_blocking_ids(int(diagnostics.get('blocking_review_count') or 0), locals(), 'C:\\NovelFinder\\data\\diagnostics\\architecture_v11\\phase2_v6\\runtime_candidates.json')),
+            'blocking_review_count': int(diagnostics.get('blocking_review_count') or 0),
+            'warning_review_count': int(diagnostics.get('warning_review_count') or 0),
+            'quality_issue_counts': dict(diagnostics.get('quality_issue_counts') or {}),
+            'blocking_quality_issue_counts': dict(diagnostics.get('blocking_quality_issue_counts') or {}),
+            'research': {'queries': list((repair_research_context or {}).get('queries') or []), 'result_count': int((repair_research_context or {}).get('result_count') or 0), 'sources': list((repair_research_context or {}).get('sources') or [])[:40], 'errors': list((repair_research_context or {}).get('errors') or [])[:20]},
+            'remaining_ids': list(diagnostics.get('repair_ai_remaining_ids') or [])[:500],
+        }
+        write_state_json(repair_ai_report_path, repair_report, domain='translation_repair_report', critical=False)
+    _nf_a19211_text_content = policy_dynamic_value('dyn_01945b706d4c7336a0896894', segments_to_timed_text(translated))
+    _nf_a19211_srt_content = policy_dynamic_value('dyn_faa961403b0c44db54dfdd3a', segments_to_srt(translated, language=target_language))
+    _nf_a19211_bilingual_srt_content = policy_dynamic_value('dyn_9a668c07e6f733557d9842fe', segments_to_bilingual_srt(translated, source_language=source_language, target_language=target_language))
+    _nf_a19211_vtt_content = policy_dynamic_value('dyn_ffbcb9a18bea8b87b91014ad', segments_to_vtt(translated, language=target_language))
+    _nf_a19211_ass_content = policy_dynamic_value('dyn_fcf92ea35038cfc8a56424dc', segments_to_ass(translated, language=target_language))
+    _nf_a19211_json_payload = {'source_language': source_language, 'target_language': target_language, 'translation_quality_version': _subtitle_quality.TRANSLATION_QUALITY_VERSION, 'translation_semantic_version': SEMANTIC_TRANSLATION_VERSION if semantic_translation_first else 'legacy-fragment-v1', 'source_transcript_fingerprint': source_transcript_fp, 'translation_content_fingerprint': content_fingerprint, 'segment_count': len(translated), 'source_segment_count': len({int(item.source_segment_id or item.id) for item in translated}), 'smart_subtitles': bool(smart_subtitles), 'subtitle_max_segment_seconds': float(subtitle_max_segment_seconds), 'subtitle_max_source_chars': int(subtitle_max_source_chars), 'scene_aware_segmentation': bool(scene_boundaries), 'scene_boundary_count': len(scene_boundaries), 'scene_analysis_path': str(scene_analysis_path) if scene_analysis_path and Path(scene_analysis_path).is_file() else '', 'evolutionary_memory_path': str(evolutionary_memory_path) if evolutionary_memory_path else '', 'repair_ai_report_path': str(repair_ai_report_path) if repair_ai_report_path.is_file() else '', 'translation_engine': translation_engine, 'translation_status': diagnostics.get('status'), 'coverage_percent': diagnostics.get('coverage_percent'), 'safe_for_full_dubbing': diagnostics.get('safe_for_full_dubbing'), 'dubbable_count': diagnostics.get('dubbable_count', 0), 'needs_review_count': diagnostics.get('needs_review_count', 0), 'blocking_ids': list(diagnostics.get('blocking_ids') or _nf11_v6_infer_blocking_ids(diagnostics.get('blocking_review_count', 0), locals(), 'C:\\NovelFinder\\data\\diagnostics\\architecture_v11\\phase2_v6\\runtime_candidates.json')), 'blocking_review_count': diagnostics.get('blocking_review_count', 0), 'warning_review_count': diagnostics.get('warning_review_count', 0), 'repair_segment_count': diagnostics.get('blocking_review_count', 0), 'loop_segment_count': diagnostics.get('cross_segment_repetition_count', 0), 'resume_available': diagnostics.get('resume_available'), 'pause_reason': diagnostics.get('pause_reason'), 'new_segments_translated': diagnostics.get('new_segments_translated'), 'checkpoint_preserved': diagnostics.get('checkpoint_preserved'), 'translation_diagnostics': diagnostics, 'segments': [item.to_dict() for item in translated]}
+    _nf_a19211_json_bytes = _nf_prepare_state_json_artifact_bytes(_nf_a19211_json_payload)
+    with _nf_translation_span('translation.publish_artifact_group'):
+        _nf_publish_artifact_group_transaction(group='TRANSLATION_DELIVERY_SET', artifacts=[{'key': 'text_path', 'destination': text_path, 'content': _nf_a19211_text_content}, {'key': 'srt_path', 'destination': srt_path, 'content': _nf_a19211_srt_content}, {'key': 'bilingual_srt_path', 'destination': bilingual_srt_path, 'content': _nf_a19211_bilingual_srt_content}, {'key': 'vtt_path', 'destination': vtt_path, 'content': _nf_a19211_vtt_content}, {'key': 'ass_path', 'destination': ass_path, 'content': _nf_a19211_ass_content}, {'key': 'json_path', 'destination': json_path, 'content': _nf_a19211_json_bytes}], commit_marker='json_path', journal_root=output_dir / '.novelfinder_artifact_transactions')
+    _nf_record_artifact_group_json_commit(json_path, domain='translation_output', critical=True, expected_sha256=_nf_a19211_hashlib.sha256(_nf_a19211_json_bytes).hexdigest().upper())
+    return {'text_path': str(text_path), 'srt_path': str(srt_path), 'bilingual_srt_path': str(bilingual_srt_path), 'vtt_path': str(vtt_path), 'ass_path': str(ass_path), 'json_path': str(json_path), 'checkpoint_path': str(checkpoint_path), 'checkpoint_db_path': str(checkpoint_db_path), 'memory_path': str(memory_path), 'source_language': source_language, 'target_language': target_language, 'translation_quality_version': _subtitle_quality.TRANSLATION_QUALITY_VERSION, 'translation_semantic_version': SEMANTIC_TRANSLATION_VERSION if semantic_translation_first else 'legacy-fragment-v1', 'source_transcript_fingerprint': source_transcript_fp, 'translation_content_fingerprint': content_fingerprint, 'translation_engine': translation_engine, 'segment_count': len(translated), 'source_segment_count': len({int(item.source_segment_id or item.id) for item in translated}), 'smart_subtitles': bool(smart_subtitles), 'subtitle_max_segment_seconds': float(subtitle_max_segment_seconds), 'subtitle_max_source_chars': int(subtitle_max_source_chars), 'scene_aware_segmentation': bool(scene_boundaries), 'scene_boundary_count': len(scene_boundaries), 'scene_analysis_path': str(scene_analysis_path) if scene_analysis_path and Path(scene_analysis_path).is_file() else '', 'evolutionary_memory_path': str(evolutionary_memory_path) if evolutionary_memory_path else '', 'repair_ai_report_path': str(repair_ai_report_path) if repair_ai_report_path.is_file() else '', 'translated_count': diagnostics.get('translated_count', 0), 'original_fallback_count': diagnostics.get('original_fallback_count', 0), 'coverage_percent': diagnostics.get('coverage_percent', 0), 'translation_status': diagnostics.get('status', 'unknown'), 'safe_for_full_dubbing': diagnostics.get('safe_for_full_dubbing', False), 'dubbable_count': diagnostics.get('dubbable_count', 0), 'resume_available': diagnostics.get('resume_available', False), 'pause_reason': diagnostics.get('pause_reason', ''), 'new_segments_translated': diagnostics.get('new_segments_translated', 0), 'checkpoint_preserved': diagnostics.get('checkpoint_preserved', False), 'legacy_import_count': diagnostics.get('legacy_import_count', 0), 'legacy_import_files': diagnostics.get('legacy_import_files', []), 'needs_review_count': diagnostics.get('needs_review_count', 0), 'blocking_ids': list(diagnostics.get('blocking_ids') or _nf11_v6_infer_blocking_ids(diagnostics.get('blocking_review_count', 0), locals(), 'C:\\NovelFinder\\data\\diagnostics\\architecture_v11\\phase2_v6\\runtime_candidates.json')), 'blocking_review_count': diagnostics.get('blocking_review_count', 0), 'warning_review_count': diagnostics.get('warning_review_count', 0), 'repair_segment_count': diagnostics.get('blocking_review_count', 0), 'loop_segment_count': diagnostics.get('cross_segment_repetition_count', 0), 'translation_mode': diagnostics.get('mode', 'unknown'), 'translation_diagnostics': diagnostics}
+
+def load_translated_segments(path: Path) -> list[TimedSegment]:
+    data = json.loads(path.read_text(encoding='utf-8'))
+    output: list[TimedSegment] = []
+    for item in data.get('segments') or []:
+        output.append(TimedSegment(id=int(item.get('id') or len(output) + 1), start=float(item.get('start') or 0), end=float(item.get('end') or 0), text=str(item.get('text') or ''), translated_text=str(item.get('translated_text') or ''), translation_status=str(item.get('translation_status') or 'pending'), tts_text=str(item.get('tts_text') or ''), quality_issues=list(item.get('quality_issues') or []), source_segment_id=int(item.get('source_segment_id')) if item.get('source_segment_id') not in (None, '') else None, source_piece_index=int(item.get('source_piece_index') or 0)))
+    return output

@@ -1,0 +1,295 @@
+from __future__ import annotations
+from novelfinder.services.unified_policy_authority_a11313a109 import policy_dynamic_value
+from novelfinder.services.unified_policy_authority_a11313a109 import policy_site_value
+from novelfinder.services.unified_policy_authority_a11313a109 import policy_runtime_value
+from novelfinder.services.unified_policy_authority_a11313a109 import policy_value, policy_object
+
+import json
+from typing import Any
+
+import requests
+
+from novelfinder.services.production_roles import enrich_ai_system_prompt
+
+from novelfinder.utils import extract_json_object
+
+
+LOCAL_AI_VERSION = "0.9.10.5"
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/api"
+DEFAULT_OLLAMA_MODEL = "qwen3:1.7b"
+
+
+class OllamaError(RuntimeError):
+    """Raised when the local Ollama service cannot complete a request."""
+
+
+def _api_root(value: str) -> str:
+    root = str(value or DEFAULT_OLLAMA_URL).strip().rstrip("/")
+    if not root:
+        return DEFAULT_OLLAMA_URL
+    if root.endswith("/api"):
+        return root
+    return root + "/api"
+
+
+def _model_names(payload: dict[str, Any]) -> list[str]:
+    output: list[str] = []
+    for item in payload.get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("model") or "").strip()
+        if name:
+            output.append(name)
+    return output
+
+
+def ollama_status(
+    *,
+    base_url: str = DEFAULT_OLLAMA_URL,
+    model: str = DEFAULT_OLLAMA_MODEL,
+    timeout: float = policy_site_value('legacy.novelfinder.services.ollama_ai.ollama_status.timeout.L46', 'site_7497573e7d48f82a68d9daa8'),
+    session: requests.Session | None = None,
+) -> dict[str, Any]:
+    """Return a fast, non-throwing health report for the local model."""
+
+    selected_model = str(model or DEFAULT_OLLAMA_MODEL).strip()
+    root = _api_root(base_url)
+    client = session or requests.Session()
+    try:
+        response = client.get(root + "/tags", timeout=max(0.2, float(timeout)))
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("resposta de status inválida")
+        models = _model_names(payload)
+        aliases = {
+            selected_model,
+            selected_model + ":latest" if ":" not in selected_model else selected_model,
+        }
+        available = any(
+            name in aliases
+            or name.removesuffix(":latest") == selected_model.removesuffix(":latest")
+            for name in models
+        )
+        return {
+            "service_available": True,
+            "model_available": bool(available),
+            "available": bool(available),
+            "model": selected_model,
+            "installed_models": models,
+            "base_url": root,
+            "error": "" if available else "modelo ainda não foi baixado",
+        }
+    except Exception as exc:  # noqa: BLE001 - status must never stop Streamlit
+        return {
+            "service_available": False,
+            "model_available": False,
+            "available": False,
+            "model": selected_model,
+            "installed_models": [],
+            "base_url": root,
+            "error": str(exc)[:700],
+        }
+
+
+class OllamaClient:
+    """Small compatibility client for NovelFinder's local multilingual AI.
+
+    It intentionally exposes the same ``chat_text`` and ``chat_json`` methods
+    used by the existing OpenRouter/Gemini clients. This lets the local model
+    review only doubtful segments without changing the translation pipeline.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = DEFAULT_OLLAMA_MODEL,
+        base_url: str = DEFAULT_OLLAMA_URL,
+        timeout: int = policy_site_value('legacy.novelfinder.services.ollama_ai.__init__.timeout.L104', 'site_31c6260f04a5213d00820e2b'),
+        keep_alive: str = "10m",
+        context_tokens: int = 8192,
+        num_gpu: int | None = None,
+        session: requests.Session | None = None,
+    ) -> None:
+        self.model = str(model or DEFAULT_OLLAMA_MODEL).strip()
+        self.base_url = _api_root(base_url)
+        self.timeout = policy_dynamic_value('dyn_9576157e6659b30fde7fde98', max(5, int(timeout)))
+        # A local reviewer must release its model after the response. Keeping a
+        # multi-GB Ollama model resident can starve the 4 GB GPU while the
+        # dubbing pipeline loads diarization/voice models. Callers that really
+        # need a warm model (for example continuous learning) opt in explicitly.
+        self.keep_alive = keep_alive if isinstance(keep_alive, int) else str(keep_alive).strip()
+        self.context_tokens = max(2048, min(32768, int(context_tokens)))
+        self.num_gpu = policy_dynamic_value('dyn_80fc373d2ee7ea379d3b77d4', int(num_gpu) if num_gpu is not None else None)
+        self._session = session or requests.Session()
+
+    def status(self, *, timeout: float = policy_site_value('legacy.novelfinder.services.ollama_ai.status.timeout.L118', 'site_4ae341367108136dd9b83f7a')) -> dict[str, Any]:
+        return ollama_status(
+            base_url=self.base_url,
+            model=self.model,
+            timeout=timeout,
+            session=self._session,
+        )
+
+    def _chat(
+        self,
+        *,
+        system: str,
+        user: str,
+        max_tokens: int,
+        temperature: float,
+        schema: dict[str, Any] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        system = enrich_ai_system_prompt(system)
+        try:
+            from novelfinder.services.sovereign_ai import load_sovereign_policy
+
+            sovereign_policy = policy_dynamic_value('dyn_1988cd93ad06ae0cf49c465a', load_sovereign_policy())
+            effective_system = sovereign_policy.decorate_local_system(system)
+            sovereign_mode = sovereign_policy.mode
+            adult_content_mode = policy_dynamic_value('dyn_de59e8dadb160ec2f8fcc2f5', sovereign_policy.adult_project_mode)
+        except Exception:  # noqa: BLE001 - local AI must still work without policy file
+            effective_system = str(system or "")
+            sovereign_mode = "compatibility"
+            adult_content_mode = policy_site_value('legacy.novelfinder.services.ollama_ai.adult_content_mode.L146', 'site_3fb9b584581d8589671f9d3b')
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "stream": False,
+            "think": False,
+            "keep_alive": self.keep_alive,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": effective_system.strip() + "\n/no_think",
+                },
+                {"role": "user", "content": str(user or "")},
+            ],
+            "options": {
+                "temperature": max(0.0, min(1.5, float(temperature))),
+                "num_predict": max(64, min(4096, int(max_tokens))),
+                "num_ctx": self.context_tokens,
+            },
+        }
+        if schema:
+            payload["format"] = schema
+        if self.num_gpu is not None:
+            # O trabalhador contínuo escolhe GPU (-1) ou CPU (0) conforme a
+            # carga/temperatura atuais. Os demais usos mantêm o padrão Ollama.
+            payload["options"]["num_gpu"] = self.num_gpu
+        try:
+            response = self._session.post(
+                self.base_url + "/chat",
+                json=payload,
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise OllamaError(
+                "A IA local não respondeu. Execute "
+                "INSTALAR_IA_MULTILINGUE_V09105.cmd ou abra o Ollama. "
+                f"Detalhe: {exc}"
+            ) from exc
+        if not response.ok:
+            try:
+                detail = response.json().get("error")
+            except Exception:  # noqa: BLE001
+                detail = response.text
+            raise OllamaError(
+                f"Ollama respondeu HTTP {response.status_code}: "
+                + str(detail or "erro desconhecido")[:900]
+            )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise OllamaError("Ollama retornou uma resposta inválida.") from exc
+        message = data.get("message") or {}
+        text = str(message.get("content") or "").strip()
+        if not text:
+            raise OllamaError("A IA local retornou texto vazio.")
+        metadata = {
+            "provider": "ollama_local",
+            "actual_model": str(data.get("model") or self.model),
+            "local": True,
+            "done": bool(data.get("done", True)),
+            "prompt_eval_count": int(data.get("prompt_eval_count") or 0),
+            "eval_count": int(data.get("eval_count") or 0),
+            "total_duration": int(data.get("total_duration") or 0),
+            "sovereign_mode": sovereign_mode,
+            "adult_content_mode": bool(adult_content_mode),
+        }
+        return text, metadata
+
+    def chat_text(
+        self,
+        *,
+        system: str,
+        user: str,
+        max_tokens: int = 3500,
+        temperature: float = policy_site_value('legacy.novelfinder.services.ollama_ai.chat_text.temperature.L219', 'site_c23992ef4b308949ca0e7d8d'),
+    ) -> tuple[str, dict[str, Any]]:
+        return self._chat(
+            system=system,
+            user=user,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+
+    def chat_json(
+        self,
+        *,
+        system: str,
+        user: str,
+        schema: dict[str, Any],
+        schema_name: str,
+        max_tokens: int = 3500,
+        temperature: float = policy_site_value('legacy.novelfinder.services.ollama_ai.chat_json.temperature.L236', 'site_ec6087663989395c998b4423'),
+    ) -> dict[str, Any]:
+        text, metadata = self._chat(
+            system=system,
+            user=user,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            schema=schema,
+        )
+        try:
+            parsed = extract_json_object(text)
+        except Exception as exc:
+            raise OllamaError(
+                f"A IA local não retornou JSON válido: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise OllamaError("A IA local retornou JSON que não era objeto.")
+        parsed["_openrouter"] = {
+            **metadata,
+            "output_mode": "json_schema",
+            "schema_name": str(schema_name or "novelfinder"),
+            "fallback_provider": "ollama_local",
+        }
+        return parsed
+
+
+def write_install_manifest(
+    output_path: str,
+    *,
+    status: dict[str, Any],
+) -> None:
+    """Used by the Windows installer after its live model test."""
+
+    from pathlib import Path
+    import time
+
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(
+            {
+                "version": LOCAL_AI_VERSION,
+                "installed_at_unix": time.time(),
+                "provider": "ollama",
+                "license": "Apache-2.0",
+                **status,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
